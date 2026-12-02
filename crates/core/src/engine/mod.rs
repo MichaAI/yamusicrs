@@ -1429,7 +1429,7 @@ impl Engine {
             if on {
                 "Выравнивание громкости: вкл"
             } else {
-                "Выравнивание громкости: выкл (bit-perfect)"
+                "Выравнивание громкости: выкл"
             }
             .into(),
         );
@@ -2030,7 +2030,7 @@ impl Engine {
     pub fn restart_bit_perfect(&mut self) {
         let Some(n) = &self.now else { return };
         if n.info.resampled_to.is_none() {
-            return self.toast("Звук и так bit-perfect".into());
+            return self.toast("Движок уже выводит трек на частоте исходника".into());
         }
         let (token, pos) = (n.token, n.pos);
         self.reload(token, pos);

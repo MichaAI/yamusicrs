@@ -219,6 +219,25 @@ pub struct ProtocolData {
     pub status: String,
 }
 
+#[derive(uniffi::Record)]
+pub struct BitPerfectGuide {
+    pub output: String,
+    pub sections: Vec<BitPerfectSection>,
+}
+
+#[derive(uniffi::Record)]
+pub struct BitPerfectSection {
+    pub title: String,
+    pub description: String,
+    pub entries: Vec<BitPerfectEntry>,
+}
+
+#[derive(uniffi::Record)]
+pub struct BitPerfectEntry {
+    pub title: String,
+    pub description: String,
+}
+
 #[derive(uniffi::Record, Clone, PartialEq, Debug)]
 pub struct LanDeviceData {
     pub id: String,
@@ -657,6 +676,29 @@ impl Core {
     /// Фон плеера: `blob`, `spectrum` или `both`.
     pub fn set_visualizer(&self, kind: String) {
         self.send(Cmd::Visualizer(kind));
+    }
+
+    pub fn bit_perfect_guide(&self) -> BitPerfectGuide {
+        use yamusic_core::audio::bit_perfect::{ANDROID_OUTPUT, GUIDE, Impact};
+
+        BitPerfectGuide {
+            output: ANDROID_OUTPUT.into(),
+            sections: Impact::ALL
+                .into_iter()
+                .map(|impact| BitPerfectSection {
+                    title: impact.title().into(),
+                    description: impact.description().into(),
+                    entries: GUIDE
+                        .iter()
+                        .filter(|entry| entry.impact == impact)
+                        .map(|entry| BitPerfectEntry {
+                            title: entry.title.into(),
+                            description: entry.description.into(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
     }
 
     pub fn set_spectrum_bars(&self, bars: u8) {

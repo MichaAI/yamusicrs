@@ -5,6 +5,7 @@
 //! треков хранятся как «сегменты» в общей шкале сэмплов, поэтому gapless и seek не
 //! сбивают таймер.
 
+pub mod bit_perfect;
 mod decoder;
 pub mod dsp;
 #[cfg(feature = "pipewire")]

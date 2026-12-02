@@ -2005,7 +2005,7 @@ private val SWITCH_FADES = listOf(0f, 0.4f, 0.8f, 1.5f)
 private val CACHE_LIMITS = listOf(0.5f, 1f, 2f, 5f)
 private val SMART_LIMITS = listOf(1f, 2f, 5f, 10f, 20f)
 
-enum class SettingsPage { Main, Offline, Spectrum, Protocols, TrackProgress }
+enum class SettingsPage { Main, Offline, Spectrum, Protocols, TrackProgress, BitPerfect }
 
 internal enum class SettingsDivider(val label: String) {
     Space("Пробел"),
@@ -2039,6 +2039,7 @@ fun SettingsTab(app: YaApp, transition: Transition<SettingsPage>, navigate: (Set
                 SettingsPage.Offline -> OfflineSettings(app, s) { navigate(SettingsPage.Main) }
                 SettingsPage.Spectrum -> SpectrumSettings(app, s) { navigate(SettingsPage.Main) }
                 SettingsPage.Protocols -> ProtocolSettings(app, s) { navigate(SettingsPage.Main) }
+                SettingsPage.BitPerfect -> BitPerfectSettings(app) { navigate(SettingsPage.Main) }
                 SettingsPage.TrackProgress -> TrackProgressSettings(app.trackProgressStyle(), app::setTrackProgressStyle) {
                     navigate(SettingsPage.Main)
                 }
@@ -2052,6 +2053,9 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
         Header("Настройки", "") {}
         Section("Звук", "Качество стрима, громкость и переходы между треками.") {
+            SubmenuRow("Bit-perfect", "Что меняет звук в плеере и после него") {
+                navigate(SettingsPage.BitPerfect)
+            }
             Group("Качество", qualityHint(s.quality, "Авто — формат выбирает Яндекс по скорости сети")) {
                 Segments(QUALITIES.map { it.second }, QUALITIES.indexOfFirst { it.first == s.quality }.coerceAtLeast(0), {
                     app.core.setQuality(QUALITIES[it].first)
@@ -2078,7 +2082,7 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
             }
             Group(null, null) {
                 Toggle("Выравнивание громкости",
-                    if (s.normalize) "Включено — треки подтягиваются к одной громкости" else "Выключено — звук bit-perfect, как в исходнике",
+                    if (s.normalize) "Выравнивает громкость треков с данными R128" else "Сохраняет исходную громкость трека",
                     s.normalize,
                 ) { app.core.setNormalize(it) }
                 // Ползунок раскрывается плавно, как эквалайзер ниже, а не выталкивает соседей рывком.
@@ -2102,7 +2106,11 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
             }
             Group(null, null) {
                 Toggle("Эквалайзер",
-                    if (s.eqEnabled) "Включён — ${s.eqGains.size} полос, звук обрабатывается" else "Выключен — звук идёт без обработки (bit-perfect)",
+                    when {
+                        !s.eqEnabled -> "Фильтры эквалайзера отключены"
+                        s.eqGains.all { kotlin.math.abs(it) <= 0.05f } -> "Плоская кривая, фильтры обходятся"
+                        else -> "${s.eqGains.size} полос для настройки частот"
+                    },
                     s.eqEnabled,
                 ) { app.core.setEqEnabled(it) }
                 androidx.compose.animation.AnimatedVisibility(s.eqEnabled) {
@@ -2263,6 +2271,31 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
             modifier = Modifier.fillMaxWidth().padding(24.dp),
             textAlign = TextAlign.Center,
         )
+    }
+}
+
+@Composable
+private fun BitPerfectSettings(app: YaApp, back: () -> Unit) {
+    val guide = remember(app) { app.core.bitPerfectGuide() }
+    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
+        TopBar("Bit-perfect", back)
+        Section("Звук после приложения", "Что происходит с потоком на пути до устройства.") {
+            Text(guide.output, style = MaterialTheme.typography.bodyMedium)
+        }
+        for (section in guide.sections) {
+            Section(section.title, section.description) {
+                for (entry in section.entries) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(entry.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            entry.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

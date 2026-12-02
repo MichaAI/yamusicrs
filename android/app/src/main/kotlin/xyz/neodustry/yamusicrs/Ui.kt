@@ -332,7 +332,7 @@ private fun BoxScope.ToastHost(app: YaApp) {
                     TextButton(onClick = { app.core.toastAction(a); app.toast.value = null }) {
                         Text(when (a) {
                             uniffi.yamusic_android.ToastAction.RESUME -> "Играть"
-                            uniffi.yamusic_android.ToastAction.BIT_PERFECT -> "Bit-perfect"
+                            uniffi.yamusic_android.ToastAction.BIT_PERFECT -> "Родной формат"
                         })
                     }
                 } ?: Spacer(Modifier.width(10.dp))
@@ -686,7 +686,7 @@ private fun WaveTab(app: YaApp, pal: Pal, s: PlayerState, holes: BlobHoles) {
         if (Viz.showsSpectrum) {
             SpectrumBackdrop(pal.blob, Modifier.fillMaxSize(), backdrop = false)
         }
-        Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = 24.dp, bottom = 120.dp)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = 24.dp, bottom = 96.dp)) {
             val now = s.track
             if (now != null && !s.waveLoading) {
                 WaveNow(app, s, now, Modifier.weight(1f), holes)
@@ -926,7 +926,7 @@ private fun WaveNow(app: YaApp, s: PlayerState, t: TrackItem, modifier: Modifier
                 tint = if (s.liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -1032,6 +1032,7 @@ private fun PresetOrb(app: YaApp, p: WavePreset, name: String, active: Boolean, 
             name,
             style = MaterialTheme.typography.labelLarge,
             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            minLines = 2,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,

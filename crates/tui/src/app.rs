@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc::UnboundedSender;
+use yamusic_core::audio::bit_perfect::{GUIDE, PIPEWIRE_OUTPUT};
 use yamusic_core::audio::spectrum::{MAX_BARS, MAX_SMOOTHING, MIN_BARS};
 use yamusic_core::engine::{self, CROSSFADE_STEPS, Effect, Engine, Entity, MY_WAVE, PlOp, err_str};
 pub use yamusic_core::engine::{Loadable, LoginState, QueueKind, Screen, quality_label};
@@ -118,6 +119,9 @@ fn eq_presets() -> Vec<(&'static str, Vec<f32>)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     Quality,
+    BitPerfect,
+    BitPerfectOutput,
+    BitPerfectEntry(usize),
     Normalize,
     TargetLufs,
     Crossfade,
@@ -158,7 +162,8 @@ pub enum Setting {
 
 impl Setting {
     /// Порядок по смыслу: звук → сеть и устройства → вид → прочее.
-    pub const ALL: [Setting; 18] = [
+    pub const ALL: [Setting; 19] = [
+        Setting::BitPerfect,
         Setting::Quality,
         Setting::Normalize,
         Setting::TargetLufs,
@@ -178,6 +183,16 @@ impl Setting {
         Setting::ReportPlays,
         Setting::Recheck,
     ];
+
+    pub const BIT_PERFECT: [Setting; GUIDE.len() + 1] = {
+        let mut rows = [Setting::BitPerfectOutput; GUIDE.len() + 1];
+        let mut i = 0;
+        while i < GUIDE.len() {
+            rows[i + 1] = Setting::BitPerfectEntry(i);
+            i += 1;
+        }
+        rows
+    };
 
     /// Подменю «Офлайн и докачка».
     pub const OFFLINE: [Setting; 6] = [
@@ -211,6 +226,9 @@ impl Setting {
         matches!(
             self,
             Setting::Recheck
+                | Setting::BitPerfect
+                | Setting::BitPerfectOutput
+                | Setting::BitPerfectEntry(_)
                 | Setting::Offline
                 | Setting::SpectrumSettings
                 | Setting::ExportDir
@@ -222,6 +240,9 @@ impl Setting {
     pub fn label(self) -> &'static str {
         match self {
             Setting::Quality => "Качество",
+            Setting::BitPerfect => "Bit-perfect ›",
+            Setting::BitPerfectOutput => "Звук после приложения",
+            Setting::BitPerfectEntry(i) => GUIDE[i].title,
             Setting::Normalize => "Выравнивание громкости",
             Setting::TargetLufs => "Целевая громкость",
             Setting::Crossfade => "Плавный переход",
@@ -257,7 +278,10 @@ impl Setting {
     pub fn hint(self) -> &'static str {
         match self {
             Setting::Quality => "Для следующих треков. «Авто» — как в мобильной Яндекс Музыке: качество выбирает сервер по замеренной скорости загрузки. Скачанные похуже тихо заменятся при проигрывании, если сервер даст лучше. Клавиша Q.",
-            Setting::Normalize => "Подгоняет громкость треков по R128 из метаданных Яндекса. Выключено — bit-perfect. Клавиша N.",
+            Setting::BitPerfect => "Что меняет PCM на выходе плеера и что происходит дальше. Enter — открыть.",
+            Setting::BitPerfectOutput => PIPEWIRE_OUTPUT,
+            Setting::BitPerfectEntry(i) => GUIDE[i].description,
+            Setting::Normalize => "Подгоняет громкость треков с данными R128 из метаданных Яндекса. Клавиша N.",
             Setting::TargetLufs => "К какой громкости выравнивать, LUFS. Работает, только когда выравнивание включено.",
             Setting::Crossfade => "Наплыв между треками, 0 — встык. Клавиша x.",
             Setting::SwitchFade => "Когда трек переключают руками (n, p, выбор в списке): прежний затухает поверх начала нового. «Резко» — как раньше, без наплыва.",
@@ -397,6 +421,7 @@ pub enum View {
     OfflineSettings,
     SpectrumSettings,
     ProtocolSettings,
+    BitPerfectSettings,
     Tracks {
         id: u64,
         title: String,
@@ -1319,7 +1344,11 @@ impl App {
             },
             View::Queue => self.engine.lan_active_device().map_or(self.engine.queue.items.len(), |(_, state)| state.queue.len()),
             View::Releases => self.releases.as_ref().and_then(Loadable::ready).map_or(0, Vec::len),
-            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+            View::Settings
+            | View::OfflineSettings
+            | View::SpectrumSettings
+            | View::ProtocolSettings
+            | View::BitPerfectSettings => {
                 self.settings_list().len()
             }
             View::Tracks { tracks, .. } => tracks.ready().map_or(0, Vec::len),
@@ -1534,7 +1563,11 @@ impl App {
                 }
             }
             View::Queue => if !self.engine.lan_select_queue(orig, false) { self.engine.play_index(orig); },
-            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+            View::Settings
+            | View::OfflineSettings
+            | View::SpectrumSettings
+            | View::ProtocolSettings
+            | View::BitPerfectSettings => {
                 self.change_setting(sel, 0)
             }
             View::Releases => {
@@ -1650,6 +1683,7 @@ impl App {
             View::OfflineSettings => &Setting::OFFLINE,
             View::SpectrumSettings => &Setting::SPECTRUM,
             View::ProtocolSettings => &Setting::PROTOCOLS,
+            View::BitPerfectSettings => &Setting::BIT_PERFECT,
             _ => &Setting::ALL,
         }
     }
@@ -1658,7 +1692,10 @@ impl App {
     pub fn setting_value(&self, s: Setting) -> String {
         match s {
             Setting::Quality => quality_label(self.engine.quality()).into(),
-            Setting::Normalize => if self.engine.normalize() { "вкл" } else { "выкл · bit-perfect" }.into(),
+            Setting::BitPerfect => String::new(),
+            Setting::BitPerfectOutput => "PipeWire".into(),
+            Setting::BitPerfectEntry(i) => GUIDE[i].impact.title().into(),
+            Setting::Normalize => if self.engine.normalize() { "вкл" } else { "выкл" }.into(),
             Setting::TargetLufs => format!("{:.0} LUFS", self.engine.cfg.normalize_target_lufs),
             Setting::Crossfade => match self.engine.crossfade() {
                 c if c > 0.0 => format!("{c:.0} с"),
@@ -1760,6 +1797,8 @@ impl App {
             }
         };
         match s {
+            Setting::BitPerfect if dir == 0 => self.push(View::BitPerfectSettings),
+            Setting::BitPerfect | Setting::BitPerfectOutput | Setting::BitPerfectEntry(_) => {}
             Setting::Quality => {
                 const QS: [Quality; 4] = [Quality::Nq, Quality::Hq, Quality::Auto, Quality::Lossless];
                 let cur = QS.iter().position(|q| *q == self.engine.quality()).unwrap_or(3);
@@ -2627,7 +2666,7 @@ impl App {
                 text: match action {
                     None => text,
                     Some(engine::ToastAction::Resume) => format!("{text} — Space"),
-                    Some(engine::ToastAction::RestartBitPerfect) => format!("{text} · B — перезапустить bit-perfect"),
+                    Some(engine::ToastAction::RestartBitPerfect) => format!("{text} · B — открыть в родном формате"),
                 },
                 at: Instant::now(),
                 error,
@@ -3452,7 +3491,11 @@ impl App {
         // Настройки: ←→ меняют значение (перемотка — с Shift).
         if matches!(
             self.page().view,
-            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings
+            View::Settings
+            | View::OfflineSettings
+            | View::SpectrumSettings
+            | View::ProtocolSettings
+            | View::BitPerfectSettings
         ) && !self.lyrics_mode
             && !(self.stage_visible())
         {

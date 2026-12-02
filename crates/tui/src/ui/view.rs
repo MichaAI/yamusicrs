@@ -819,7 +819,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx) {
                 ("Space", "пауза"),
                 ("?", "все клавиши"),
             ],
-            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => &[
+            View::BitPerfectSettings => &[("↑↓", "читать"), ("Esc", "назад")],
+            View::Settings
+            | View::OfflineSettings
+            | View::SpectrumSettings
+            | View::ProtocolSettings => &[
                 ("↑↓", "выбор"),
                 ("←→", "значение"),
                 ("Enter", "изменить"),
@@ -883,6 +887,7 @@ fn draw_page(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         View::OfflineSettings => "Офлайн и докачка".into(),
         View::SpectrumSettings => "Визуализация".into(),
         View::ProtocolSettings => "Протоколы".into(),
+        View::BitPerfectSettings => "Bit-perfect".into(),
         View::Tracks {
             title, album: Some(a), ..
         } if app.engine.liked_albums.contains(a) => format!("\u{f004} {title}"),
@@ -992,7 +997,11 @@ fn draw_page(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             mixed_list(f, inner, app, &rows, ctx);
         }
         View::Releases => draw_releases(f, inner, app, ctx),
-        View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+        View::Settings
+        | View::OfflineSettings
+        | View::SpectrumSettings
+        | View::ProtocolSettings
+        | View::BitPerfectSettings => {
             draw_settings(f, inner, app, ctx)
         }
         View::Search => draw_search(f, inner, app, ctx),
@@ -1699,10 +1708,16 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             RowKind::Other(s.label().into(), v)
         })
         .collect();
-    let hint_h = 4.min(area.height.saturating_sub(rows.len() as u16));
+    let text = items[sel].hint();
+    let hint_h = if matches!(app.page().view, View::BitPerfectSettings) {
+        let width = area.width.saturating_sub(4).max(1) as usize;
+        let lines = textwrap::wrap(text, width).len().saturating_add(1);
+        lines.min(usize::from(area.height / 2)) as u16
+    } else {
+        4.min(area.height.saturating_sub(rows.len() as u16))
+    };
     let [list, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(hint_h)]).areas(area);
     mixed_list(f, list, app, &rows, ctx);
-    let text = items[sel].hint();
     let p = Paragraph::new(Line::styled(text, ctx.dim())).wrap(ratatui::widgets::Wrap { trim: true });
     let hint = Rect {
         x: hint.x + 2,
@@ -2897,7 +2912,7 @@ fn draw_info(
         if let Some(to) = resampled_to {
             badges.push(Span::styled(format!("→ {} ресемплинг ", khz(to)), ctx.accent()));
             badges.push(Span::styled("B ", ctx.accent().add_modifier(Modifier::BOLD)));
-            badges.push(Span::styled("bit-perfect  ", ctx.dim()));
+            badges.push(Span::styled("родной формат  ", ctx.dim()));
         }
         match local_now.map(|n| &n.origin) {
             Some(Some(Origin::Library)) => badges.push(Span::styled("● библиотека", ctx.dim())),
@@ -3657,7 +3672,7 @@ fn draw_help(f: &mut Frame, area: Rect, ctx: &Ctx) {
         ("Y", "слушать на…: перенести очередь или управлять устройством"),
         (
             "B",
-            "после перехода на lossless с ресемплингом — перезапустить трек bit-perfect",
+            "после перехода на lossless с ресемплингом — открыть трек в родном формате",
         ),
         ("N", "выравнивание громкости вкл/выкл"),
         ("x", "плавный переход: выкл → 3 → 6 → 10 с"),
