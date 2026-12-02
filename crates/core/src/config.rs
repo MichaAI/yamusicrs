@@ -35,6 +35,11 @@ pub struct Config {
     /// Ynison: телефон видит yamusicrs в «Слушать на…» и управляет им; включённое здесь
     /// забирает воспроизведение у других устройств.
     pub ynison: bool,
+    /// Локальный пульт и перенос очереди между сопряжёнными YaMusicRS.
+    pub lan: bool,
+    /// Входящий TCP для libp2p. 0 — выбрать свободный порт.
+    pub lan_port: u16,
+    pub lan_trusted: std::collections::BTreeMap<String, String>,
     /// Быстрый старт: трек из сети начинает играть в AAC, lossless подменяет его на ходу;
     /// следующие треки очереди прогреваются заранее.
     pub fast_start: bool,
@@ -67,6 +72,7 @@ pub struct Config {
     pub eq_gains: Vec<f32>,
     /// Что рисовать на фоне: `blob`, `spectrum` или `both` (блоб + спектр).
     pub visualizer: String,
+    pub spectrum: crate::audio::spectrum::SpectrumParams,
     /// Наплыв при ручной смене трека (кнопка, выбор в списке), сек; 0 — резко.
     pub switch_fade_secs: f32,
     /// Сохранять в библиотеку всё сыгранное. `false` — только коллекцию (лайки и свои
@@ -100,6 +106,9 @@ impl Default for Config {
             fps: 30,
             report_plays: true,
             ynison: true,
+            lan: false,
+            lan_port: 43817,
+            lan_trusted: Default::default(),
             fast_start: true,
             warm_ahead: 5,
             wave_after_list: true,
@@ -116,6 +125,7 @@ impl Default for Config {
             eq_enabled: false,
             eq_gains: vec![0.0; 10],
             visualizer: "blob".into(),
+            spectrum: Default::default(),
             switch_fade_secs: 0.4,
             keep_played: None,
             cache_gb: 1.0,

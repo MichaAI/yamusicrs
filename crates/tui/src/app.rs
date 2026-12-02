@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc::UnboundedSender;
-pub use yamusic_core::engine::{Loadable, LoginState, QueueKind, Screen, quality_label};
+use yamusic_core::audio::spectrum::{MAX_BARS, MAX_SMOOTHING, MIN_BARS};
 use yamusic_core::engine::{self, CROSSFADE_STEPS, Effect, Engine, Entity, MY_WAVE, PlOp, err_str};
+pub use yamusic_core::engine::{Loadable, LoginState, QueueKind, Screen, quality_label};
+use yamusic_core::protocol::Protocol;
 
 use crate::api::{self, ArtistBrief, Client, Playlist, Quality, SearchResult, Track};
 use crate::audio::{self, Token};
@@ -124,7 +126,9 @@ pub enum Setting {
     /// Сохранять всё сыгранное или только коллекцию.
     KeepPlayed,
     ReportPlays,
-    Ynison,
+    Protocols,
+    Protocol(Protocol),
+    LanPairing,
     /// Открывает подменю «Офлайн и докачка».
     Offline,
     OfflineMode,
@@ -138,7 +142,11 @@ pub enum Setting {
     PresaveHour,
     Fps,
     Dither,
+    SpectrumSettings,
     Visualizer,
+    SpectrumBars,
+    SpectrumSmoothing,
+    SpectrumAutosens,
     Equalizer,
     /// Действие: перепроверить качество скачанных треков.
     Recheck,
@@ -161,8 +169,8 @@ impl Setting {
         Setting::KeepPlayed,
         Setting::ExportDir,
         Setting::ExportAsk,
-        Setting::Ynison,
-        Setting::Visualizer,
+        Setting::Protocols,
+        Setting::SpectrumSettings,
         Setting::Fps,
         Setting::Dither,
         Setting::FullReleaseDate,
@@ -181,9 +189,34 @@ impl Setting {
         Setting::SmartWifiOnly,
     ];
 
+    pub const PROTOCOLS: [Setting; Protocol::ALL.len() + 1] = {
+        let mut rows = [Setting::LanPairing; Protocol::ALL.len() + 1];
+        let mut i = 0;
+        while i < Protocol::ALL.len() {
+            rows[i] = Setting::Protocol(Protocol::ALL[i]);
+            i += 1;
+        }
+        rows
+    };
+
+    pub const SPECTRUM: [Setting; 4] = [
+        Setting::Visualizer,
+        Setting::SpectrumBars,
+        Setting::SpectrumSmoothing,
+        Setting::SpectrumAutosens,
+    ];
+
     /// Открывает подменю, а не меняет значение.
     pub fn is_action(self) -> bool {
-        matches!(self, Setting::Recheck | Setting::Offline | Setting::ExportDir)
+        matches!(
+            self,
+            Setting::Recheck
+                | Setting::Offline
+                | Setting::SpectrumSettings
+                | Setting::ExportDir
+                | Setting::Protocols
+                | Setting::LanPairing
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -195,7 +228,9 @@ impl Setting {
             Setting::SwitchFade => "Смена трека",
             Setting::KeepPlayed => "Сохранять сыгранное",
             Setting::ReportPlays => "Отправлять прослушивания",
-            Setting::Ynison => "Ynison (Слушать на…)",
+            Setting::Protocols => "Протоколы ›",
+            Setting::Protocol(protocol) => protocol.title(),
+            Setting::LanPairing => "Сопряжение устройств ›",
             Setting::Offline => "Офлайн и докачка ›",
             Setting::SmartWindow => "Когда докачивать",
             Setting::SmartWifiOnly => "Докачивать только не по мобильной сети",
@@ -207,7 +242,11 @@ impl Setting {
             Setting::PresaveHour => "Уведомление о выходе пресейва",
             Setting::Fps => "Кадров в секунду",
             Setting::Dither => "Дизеринг блоба",
+            Setting::SpectrumSettings => "Визуализация ›",
             Setting::Visualizer => "Фон плеера",
+            Setting::SpectrumBars => "Столбики",
+            Setting::SpectrumSmoothing => "Сглаживание",
+            Setting::SpectrumAutosens => "Авточувствительность",
             Setting::Equalizer => "Эквалайзер",
             Setting::Recheck => "Перепроверить качество скачанного",
             Setting::ExportDir => "Папка экспорта",
@@ -224,17 +263,23 @@ impl Setting {
             Setting::SwitchFade => "Когда трек переключают руками (n, p, выбор в списке): прежний затухает поверх начала нового. «Резко» — как раньше, без наплыва.",
             Setting::KeepPlayed => "«Всё» — каждый сыгранный трек остаётся в библиотеке. «Только коллекцию» — насовсем сохраняются лайки и треки своих плейлистов, остальное сыгранное лежит кешем (.cache в папке библиотеки, лимит cache_gb в config.toml) и в скачанном не числится.",
             Setting::ReportPlays => "Передавать Яндексу историю прослушиваний (влияет на рекомендации и «недавно слушали»).",
-            Setting::Ynison => "yamusicrs появляется в «Слушать на…» в приложениях Яндекс Музыки: оттуда можно переключить музыку сюда и управлять ею. Включённое здесь забирает воспроизведение у телефона.",
+            Setting::Protocols => "Подключения для «Слушать на…». Enter — открыть, Esc — назад.",
+            Setting::Protocol(protocol) => protocol.description(),
+            Setting::LanPairing => "Сверьте отпечаток устройства и подтвердите его на обеих сторонах.",
             Setting::Offline => "Офлайн-режим и докачка треков для офлайн-волны. Enter — открыть, Esc — назад.",
             Setting::SmartWindow => "Окно по местному времени: стрелками — сдвиг начала, Enter — следующий вариант (всегда, ночью 1–7, 22–8).",
             Setting::SmartWifiOnly => "Как официальный клиент: по мобильной сети не качать. На компьютере сеть считается Wi-Fi.",
-            Setting::OfflineMode => "Не ходить в сеть: Коллекция, плейлисты и офлайн-волна из скачанного. Запоминается между запусками (как флаг --offline).",
+            Setting::OfflineMode => "Коллекция, плейлисты и офлайн-волна из скачанного, без запросов к Яндекс Музыке. Запоминается между запусками (как флаг --offline).",
             Setting::SmartDownload => "Как в мобильной Яндекс Музыке: сервер подбирает треки, которые может выбрать офлайн-волна, и они тихо докачиваются в библиотеку. Подобранное, но не сыгранное, сервер может потом попросить удалить; своё и сыгранное не удаляется.",
             Setting::SmartQuality => "Отдельно от качества стрима: докачка может быть экономнее.",
             Setting::SmartLimit => "Сколько места отдать подобранным трекам.",
             Setting::FullReleaseDate => "В шапке альбома — день, месяц и год выхода, а не только год.",
             Setting::PresaveHour => "В котором часу дня выхода пресейвнутого релиза показать уведомление (по местному времени; релизы выходят в полночь по Москве). Приходит, пока yamusicrs запущен; запущен позже — придёт сразу.",
             Setting::Fps => "Частота кадров анимаций (блоб, прокрутка, перебор символов).",
+            Setting::SpectrumSettings => "Настройки фона плеера и столбиков спектра. Enter — открыть, Esc — назад.",
+            Setting::SpectrumBars => "Количество частотных полос от басов до верхних частот.",
+            Setting::SpectrumSmoothing => "Чем меньше значение, тем быстрее столбики реагируют на изменения звука.",
+            Setting::SpectrumAutosens => "Подстраивает высоту столбиков под уровень сигнала.",
             Setting::Visualizer => "Блоб — мягкие пятна цвета обложки, спектр — столбики по звучанию, оба — столбики поверх блоба.",
             Setting::Equalizer => "10 полос; пресеты: плоский, бас, вокал, яркий. Точная настройка — eq_gains в config.toml. Плоский и выключенный не трогают звук.",
             Setting::Dither => "Шум против «колец» на градиентах блоба, в ступенях 8 бит; 0 — выключен.",
@@ -298,8 +343,19 @@ pub enum Popup {
     Confirm { text: String, action: ConfirmAction },
     /// В каком формате сохранить трек файлом (см. [`EXPORT_FORMATS`]).
     Export { track: Track, sel: usize },
-    /// Ynison «Слушать на»: (id, название, тип, активно); первая строка — этот компьютер (id пустой).
-    Devices { list: Vec<(String, String, String, bool)>, sel: usize },
+    Devices {
+        list: Vec<DeviceRow>,
+        sel: usize,
+        pairing: bool,
+    },
+}
+
+pub struct DeviceRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub active: bool,
+    pub detail: Option<String>,
 }
 
 pub enum InputAction {
@@ -339,6 +395,8 @@ pub enum View {
     Settings,
     /// Подменю настроек «Офлайн и докачка».
     OfflineSettings,
+    SpectrumSettings,
+    ProtocolSettings,
     Tracks {
         id: u64,
         title: String,
@@ -532,8 +590,6 @@ pub struct App {
     pub blob_colors: [[f32; 3]; 4],
     /// Плавные энергия и скорость блоба.
     pub blob_energy: f32,
-    /// Сглаженные уровни столбиков спектра.
-    pub spec: Vec<f32>,
     pub blob_speed: f32,
     pub images: Images,
     pub gfx: crate::render::Gfx,
@@ -645,7 +701,8 @@ impl App {
         let images = Images::new(cfg.kitty_enabled());
         let gfx = crate::render::Gfx::new(cfg.gpu && cfg.kitty_enabled());
         let kitty_text = cfg.kitty_text_enabled();
-        let engine = Engine::new(etx, cfg, paths, offline, Box::new(audio::pipewire::spawn))?;
+        let mut engine = Engine::new(etx, cfg, paths, offline, Box::new(audio::pipewire::spawn))?;
+        engine.start_protocols();
 
         let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel();
         let mpris = mpris::spawn(mtx);
@@ -680,7 +737,6 @@ impl App {
             search: None,
             wave_phase: 0.0,
             blob_energy: 0.0,
-            spec: Vec::new(),
             blob_speed: 0.3,
             blob_colors: [
                 [255.0, 204.0, 0.0],
@@ -1261,9 +1317,11 @@ impl App {
                 Some(Loadable::Ready(items)) => items.len(),
                 _ => 0,
             },
-            View::Queue => self.engine.queue.items.len(),
+            View::Queue => self.engine.lan_active_device().map_or(self.engine.queue.items.len(), |(_, state)| state.queue.len()),
             View::Releases => self.releases.as_ref().and_then(Loadable::ready).map_or(0, Vec::len),
-            View::Settings | View::OfflineSettings => self.settings_list().len(),
+            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+                self.settings_list().len()
+            }
             View::Tracks { tracks, .. } => tracks.ready().map_or(0, Vec::len),
             View::Artist { brief, .. } => brief.ready().map_or(0, |b| artist_rows(b).len()),
             View::Albums { albums, .. } => albums.ready().map_or(0, Vec::len),
@@ -1366,6 +1424,9 @@ impl App {
 
     /// Трек под курсором, если в текущем виде это трек.
     pub fn selected_track(&self) -> Option<&Track> {
+        if matches!(self.page().view, View::Queue) && self.engine.lan_active_device().is_some() {
+            return None;
+        }
         let sel = self.page().sel;
         if let Some(ts) = self.page_tracks() {
             return ts.get(self.sel_index());
@@ -1387,7 +1448,9 @@ impl App {
     fn target_track(&self) -> Option<Track> {
         self.selected_track()
             .cloned()
-            .or_else(|| self.engine.now.as_ref().map(|n| n.track.clone()))
+            .or_else(|| {
+                self.engine.lan_active_device().is_none().then(|| self.engine.now.as_ref().map(|n| n.track.clone())).flatten()
+            })
     }
 
     fn activate(&mut self) {
@@ -1470,8 +1533,10 @@ impl App {
                     _ => {}
                 }
             }
-            View::Queue => self.engine.play_index(orig),
-            View::Settings | View::OfflineSettings => self.change_setting(sel, 0),
+            View::Queue => if !self.engine.lan_select_queue(orig, false) { self.engine.play_index(orig); },
+            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+                self.change_setting(sel, 0)
+            }
             View::Releases => {
                 if let Some(a) = self
                     .releases
@@ -1581,7 +1646,12 @@ impl App {
 
     /// Строки текущего экрана настроек (основной или подменю).
     pub fn settings_list(&self) -> &'static [Setting] {
-        if matches!(self.page().view, View::OfflineSettings) { &Setting::OFFLINE } else { &Setting::ALL }
+        match self.page().view {
+            View::OfflineSettings => &Setting::OFFLINE,
+            View::SpectrumSettings => &Setting::SPECTRUM,
+            View::ProtocolSettings => &Setting::PROTOCOLS,
+            _ => &Setting::ALL,
+        }
     }
 
     /// Текущее значение строки настроек.
@@ -1600,9 +1670,25 @@ impl App {
             },
             Setting::KeepPlayed => if self.engine.keep_played() { "всё" } else { "только коллекцию" }.into(),
             Setting::ReportPlays => if self.engine.cfg.report_plays { "да" } else { "нет" }.into(),
-            Setting::Ynison => self.engine.ynison_label(),
-            Setting::OfflineMode => if self.engine.cfg.offline_mode { "вкл" } else { "выкл" }.into(),
-            Setting::SmartDownload => if self.engine.cfg.smart_download { "вкл" } else { "выкл" }.into(),
+            Setting::Protocols => Protocol::ALL
+                .into_iter()
+                .filter(|p| self.engine.protocol_enabled(*p))
+                .count()
+                .to_string(),
+            Setting::Protocol(protocol) => self.engine.protocol_status(protocol),
+            Setting::LanPairing => self.engine.lan_fingerprint().unwrap_or_default(),
+            Setting::OfflineMode => if self.engine.cfg.offline_mode {
+                "вкл"
+            } else {
+                "выкл"
+            }
+            .into(),
+            Setting::SmartDownload => if self.engine.cfg.smart_download {
+                "вкл"
+            } else {
+                "выкл"
+            }
+            .into(),
             Setting::SmartQuality => quality_label(self.engine.cfg.smart_quality).into(),
             Setting::SmartLimit => format!(
                 "{} ГБ, занято {:.1}",
@@ -1630,6 +1716,15 @@ impl App {
                 0 => "выкл".into(),
                 d => d.to_string(),
             },
+            Setting::SpectrumSettings => self.setting_value(Setting::Visualizer),
+            Setting::SpectrumBars => self.engine.cfg.spectrum.bars.to_string(),
+            Setting::SpectrumSmoothing => format!("{}%", self.engine.cfg.spectrum.smoothing),
+            Setting::SpectrumAutosens => if self.engine.cfg.spectrum.autosens {
+                "вкл"
+            } else {
+                "выкл"
+            }
+            .into(),
             Setting::Visualizer => match self.engine.cfg.visualizer.as_str() {
                 "spectrum" => "спектр",
                 "both" => "блоб + спектр",
@@ -1701,7 +1796,12 @@ impl App {
                 self.engine.set_keep_played(on);
             }
             Setting::ReportPlays => self.engine.toggle_report_plays(),
-            Setting::Ynison => self.engine.toggle_ynison(),
+            Setting::Protocols if dir == 0 => self.push(View::ProtocolSettings),
+            Setting::LanPairing if dir == 0 => self.open_lan_pairing(),
+            Setting::Protocol(protocol) => self
+                .engine
+                .set_protocol(protocol, !self.engine.protocol_enabled(protocol)),
+            Setting::Protocols | Setting::LanPairing => {}
             Setting::OfflineMode => {
                 let on = !self.engine.cfg.offline_mode;
                 self.engine.set_offline_mode(on);
@@ -1767,14 +1867,34 @@ impl App {
                 self.engine.cfg.blob_dither = step(5, self.engine.cfg.blob_dither.min(4) as usize) as u32;
                 self.engine.cfg.save(&self.engine.paths);
             }
+            Setting::SpectrumSettings if dir == 0 => self.push(View::SpectrumSettings),
+            Setting::SpectrumSettings => {}
             Setting::Visualizer => {
-                self.engine.cfg.visualizer = match self.engine.cfg.visualizer.as_str() {
-                    "blob" => "spectrum",
-                    "spectrum" => "both",
-                    _ => "blob",
-                }
-                .into();
-                self.engine.cfg.save(&self.engine.paths);
+                let modes = ["blob", "spectrum", "both"];
+                let current = modes.iter().position(|m| *m == self.engine.cfg.visualizer).unwrap_or(0);
+                self.engine.cfg.visualizer = modes[step(modes.len(), current)].into();
+                self.engine.apply_spectrum();
+            }
+            Setting::SpectrumBars => {
+                let bars = self.engine.cfg.spectrum.bars;
+                self.engine.cfg.spectrum.bars =
+                    MIN_BARS + step(MAX_BARS - MIN_BARS as usize + 1, usize::from(bars - MIN_BARS)) as u8;
+                self.engine.apply_spectrum();
+            }
+            Setting::SpectrumSmoothing => {
+                let current = usize::from(self.engine.cfg.spectrum.smoothing);
+                let max = usize::from(MAX_SMOOTHING);
+                let adjustment = if dir == 0 { 1 } else { dir } * 5;
+                self.engine.cfg.spectrum.smoothing = if dir == 0 && current == max {
+                    0
+                } else {
+                    current.saturating_add_signed(adjustment).min(max) as u8
+                };
+                self.engine.apply_spectrum();
+            }
+            Setting::SpectrumAutosens => {
+                self.engine.cfg.spectrum.autosens = !self.engine.cfg.spectrum.autosens;
+                self.engine.apply_spectrum();
             }
             Setting::Equalizer => {
                 // Выкл → пресеты по кругу → выкл.
@@ -1864,6 +1984,7 @@ impl App {
 
     /// Shift+↑/↓ (K/J) в своём плейлисте: сдвинуть трек на одну позицию.
     fn move_track(&mut self, d: isize) {
+        if matches!(self.page().view, View::Queue) && self.engine.lan_active_device().is_some() { return; }
         if self.page().filtered.is_some() {
             self.toast("Сначала сними фильтр — переставлять можно только в полном списке".into());
             return;
@@ -2222,7 +2343,26 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Engine(m) => self.engine.on_msg(m),
+            Msg::Engine(m) => {
+                let devices_changed = matches!(m, engine::Msg::Lan(..) | engine::Msg::Ynison(..));
+                let old_remote_cover = self
+                    .engine
+                    .lan_remote()
+                    .and_then(|(_, state)| state.track.as_ref()?.cover.clone());
+                self.engine.on_msg(m);
+                let new_remote_cover = self
+                    .engine
+                    .lan_remote()
+                    .and_then(|(_, state)| state.track.as_ref()?.cover.clone());
+                if new_remote_cover != old_remote_cover
+                    && let Some(cover) = new_remote_cover
+                {
+                    self.fetch_cover(&cover);
+                }
+                if devices_changed {
+                    self.refresh_devices();
+                }
+            }
             Msg::Notify {
                 token,
                 title,
@@ -2374,12 +2514,17 @@ impl App {
                         self.images.insert(key.clone(), img);
                         self.palettes.insert(key.clone(), pal);
                         let now_cover = self.engine.now.as_ref().and_then(|n| n.track.cover_uri()).map(str::to_owned);
+                        let remote_cover = self
+                            .engine
+                            .lan_remote()
+                            .and_then(|(_, state)| state.track.as_ref()?.cover.clone());
                         let loading_cover = self
                             .engine.loading_track
                             .as_ref()
                             .and_then(|t| t.cover_uri())
                             .map(str::to_owned);
                         if now_cover.as_deref() == Some(&key)
+                            || remote_cover.as_deref() == Some(&key)
                             || (self.engine.now.is_none() && loading_cover.as_deref() == Some(&key))
                         {
                             self.theme.set(pal);
@@ -2400,16 +2545,8 @@ impl App {
             }
             Msg::Mpris(c) => match c {
                 mpris::Command::PlayPause => self.engine.toggle_pause(),
-                mpris::Command::Play => {
-                    if self.engine.player.paused() {
-                        self.engine.toggle_pause()
-                    }
-                }
-                mpris::Command::Pause => {
-                    if !self.engine.player.paused() {
-                        self.engine.toggle_pause()
-                    }
-                }
+                mpris::Command::Play => self.engine.set_playback_paused(false),
+                mpris::Command::Pause => self.engine.set_playback_paused(true),
                 mpris::Command::Next => self.engine.next(),
                 mpris::Command::Previous => self.engine.prev(),
                 mpris::Command::Stop => {
@@ -2681,22 +2818,84 @@ impl App {
         self.open_artist(a);
     }
 
-    /// Окно «Слушать на» (Ynison): этот компьютер и устройства аккаунта.
     fn open_devices(&mut self) {
-        if !self.engine.cfg.ynison {
-            return self.engine.toast("Ynison выключен — включите в настройках «Ynison (Слушать на…)»".into());
+        if !Protocol::ALL
+            .into_iter()
+            .any(|protocol| self.engine.protocol_enabled(protocol))
+        {
+            return self
+                .engine
+                .toast("Включите подключение в настройках «Протоколы»".into());
         }
-        let here = self.engine.yn_active || self.engine.yn_other_device().is_none();
-        let mut list = vec![(String::new(), "Этот компьютер".to_string(), "WEB".to_string(), here)];
-        list.extend(
-            self.engine
-                .yn_devices()
-                .into_iter()
-                .filter(|d| d.4)
-                .map(|(id, title, kind, active, _)| (id, if title.is_empty() { "Устройство без имени".into() } else { title }, kind, active)),
-        );
-        let sel = list.iter().position(|d| d.3).unwrap_or(0);
-        self.popup = Some(Popup::Devices { list, sel });
+        self.popup = Some(Popup::Devices {
+            list: self.device_rows(false),
+            sel: 0,
+            pairing: false,
+        });
+    }
+
+    fn open_lan_pairing(&mut self) {
+        if !self.engine.cfg.lan {
+            return self.engine.toast("Сначала включите локальную сеть".into());
+        }
+        self.popup = Some(Popup::Devices {
+            list: self.device_rows(true),
+            sel: 0,
+            pairing: true,
+        });
+    }
+
+    fn device_rows(&self, pairing: bool) -> Vec<DeviceRow> {
+        let mut rows = Vec::new();
+        let remote = self.engine.lan_active_device().map(|(id, _)| id.to_string());
+        let shared_lan = self.engine.lan_session_active();
+        let local = self.engine.cfg.lan && (shared_lan || !self.engine.yn_connected);
+        if !pairing && (local || self.engine.yn_connected) {
+            rows.push(DeviceRow {
+                id: String::new(),
+                name: "Этот компьютер".into(),
+                kind: if local { "LAN" } else { "WEB" }.into(),
+                active: remote.is_none() && (shared_lan || self.engine.yn_other_device().is_none()),
+                detail: None,
+            });
+        }
+        if self.engine.cfg.lan {
+            rows.extend(self.engine.lan_devices().into_iter().filter(|d| pairing || d.paired).map(|d| {
+                let active = remote.as_ref() == Some(&d.id);
+                let detail = if pairing {
+                    let status = if d.paired { "сопряжено" } else if !d.online { "вне сети" }
+                        else if d.trusted { "ожидает подтверждения" } else { "найдено" };
+                    Some(format!("{} · {status}", d.fingerprint))
+                } else {
+                    None
+                };
+                DeviceRow { id: d.id, name: d.name, kind: "LAN".into(), active, detail }
+            }));
+        }
+        if !pairing && !shared_lan && self.engine.yn_connected {
+            rows.extend(self.engine.yn_devices().into_iter().filter(|d| d.4).map(|(id, name, kind, active, _)| DeviceRow {
+                id, name, kind, active, detail: Some("Ynison".into()),
+            }));
+        }
+        rows
+    }
+
+    fn refresh_devices(&mut self) {
+        let Some(Popup::Devices { pairing, list, sel }) = &self.popup else {
+            return;
+        };
+        let pairing = *pairing;
+        let selected = list.get(*sel).map(|d| d.id.as_str());
+        let new = self.device_rows(pairing);
+        let sel = new
+            .iter()
+            .position(|d| Some(d.id.as_str()) == selected)
+            .unwrap_or_else(|| (*sel).min(new.len().saturating_sub(1)));
+        self.popup = Some(Popup::Devices {
+            list: new,
+            sel,
+            pairing,
+        });
     }
 
     fn go_album(&mut self, a: api::Album) {
@@ -2709,8 +2908,8 @@ impl App {
             Some(Popup::Artists { list, sel }) => {
                 *sel = (*sel as isize + d).clamp(0, list.len() as isize - 1) as usize;
             }
-            Some(Popup::Devices { list, sel }) => {
-                *sel = (*sel as isize + d).clamp(0, list.len() as isize - 1) as usize;
+            Some(Popup::Devices { list, sel, .. }) => {
+                *sel = (*sel as isize + d).clamp(0, list.len().saturating_sub(1) as isize) as usize;
             }
             Some(Popup::Export { sel, .. }) => {
                 *sel = (*sel as isize + d).clamp(0, EXPORT_FORMATS.len() as isize - 1) as usize;
@@ -2767,15 +2966,31 @@ impl App {
                     self.engine.export(track, fmt, dir);
                 }
             }
-            Some(Popup::Devices { list, .. }) => {
-                if let Some((id, ..)) = list.into_iter().nth(i) {
-                    let id = if id.is_empty() {
-                        self.engine.ynison.as_ref().map(|h| h.device_id.clone()).unwrap_or_default()
+            Some(Popup::Devices { list, sel, pairing }) => {
+                if let Some(device) = list.get(i) {
+                    if pairing {
+                        if let Some(peer) = self.engine.lan_devices().into_iter().find(|p| p.id == device.id) {
+                            self.engine.set_lan_trust(&device.id, !peer.trusted);
+                        }
+                    } else if device.kind == "LAN" {
+                        self.engine.choose_lan_output((!device.id.is_empty()).then_some(device.id.as_str()));
+                        return;
                     } else {
-                        id
-                    };
-                    self.engine.yn_transfer(&id);
+                        let id = if device.id.is_empty() {
+                            self.engine
+                                .ynison
+                                .as_ref()
+                                .map(|h| h.device_id.clone())
+                                .unwrap_or_default()
+                        } else {
+                            device.id.clone()
+                        };
+                        self.engine.yn_transfer(&id);
+                        return;
+                    }
                 }
+                self.popup = Some(Popup::Devices { list, sel, pairing });
+                self.refresh_devices();
             }
             Some(p @ Popup::Input { .. }) => self.popup = Some(p),
             None => {}
@@ -2828,6 +3043,13 @@ impl App {
         }
     }
 
+    pub fn stage_visible(&self) -> bool {
+        self.stage_mode && match self.engine.lan_active_device() {
+            Some((_, state)) => state.track.is_some(),
+            None => self.engine.now.is_some(),
+        }
+    }
+
     fn toggle_stage(&mut self) {
         self.stage_mode = !self.stage_mode;
         self.fx_view = Some(Instant::now());
@@ -2844,12 +3066,14 @@ impl App {
         let on_tab =
             m.row == self.areas.header.y && self.areas.tabs.iter().any(|(a, b)| m.column >= *a && m.column < *b);
         let on_lyric = inside(self.areas.lyrics) && self.lyrics_hits.iter().any(|(y, _)| *y == m.row);
-        let stage = self.stage_mode && self.engine.now.is_some();
+        let stage = self.stage_visible();
         let on_wave =
             (!stage && matches!(self.page().view, View::Wave) && self.wave_hits.iter().any(|(r, _)| inside(*r)))
                 || self.controls.iter().any(|(r, _)| inside(*r));
         let on_stage_text = stage
-            && (inside(self.areas.stage_title) || inside(self.areas.stage_artist) || inside(self.areas.stage_album));
+            && (inside(self.areas.stage_album)
+                || (self.engine.lan_active_device().is_none()
+                    && (inside(self.areas.stage_title) || inside(self.areas.stage_artist))));
         let on_popup = self.popup.is_some() && self.popup_hits.iter().any(|(r, _)| inside(*r));
         if self.popup.is_some() {
             if on_popup != self.pointer {
@@ -2956,7 +3180,7 @@ impl App {
             return;
         }
         // Экран волны: клик по пресету — выбрать (повторный — включить), кнопки ⏮ ▶ ⏭, колесо — по дуге.
-        let stage = self.stage_mode && self.engine.now.is_some();
+        let stage = self.stage_visible();
         // В сцене экран волны не виден — его пресеты и кнопки не должны ловить клики.
         if !stage && matches!(self.page().view, View::Wave) && inside(self.areas.main) {
             match m.kind {
@@ -3032,7 +3256,7 @@ impl App {
                     self.lyrics_user_offset += if up { -1.0 } else { 1.0 };
                     self.lyrics_user_at = Some(Instant::now());
                 } else if inside(self.areas.player) || stage {
-                    self.engine.set_volume(self.engine.player.volume() + if up { 0.05 } else { -0.05 });
+                    self.engine.set_volume(self.engine.playback_volume() + if up { 0.05 } else { -0.05 });
                 } else if inside(self.areas.main) {
                     self.move_sel(if up { -3 } else { 3 });
                 }
@@ -3044,14 +3268,14 @@ impl App {
                         1 => self.engine.toggle_pause(),
                         _ => self.engine.next(),
                     }
-                } else if stage && inside(self.areas.stage_title) {
+                } else if stage && self.engine.lan_active_device().is_none() && inside(self.areas.stage_title) {
                     self.show_track_info();
-                } else if stage && inside(self.areas.stage_artist) {
+                } else if stage && self.engine.lan_active_device().is_none() && inside(self.areas.stage_artist) {
                     if let Some(t) = self.engine.now.as_ref().map(|n| n.track.clone()) {
                         self.pick_artist(&t);
                     }
                 } else if stage && inside(self.areas.stage_album) {
-                    if let Some(a) = self.engine.now.as_ref().and_then(|n| n.track.albums.first().cloned()) {
+                    if let Some(a) = crate::ui::displayed_track(self).and_then(|t| t.albums.into_iter().next()) {
                         self.go_album(a);
                     }
                 } else if inside(self.areas.cover) {
@@ -3081,7 +3305,8 @@ impl App {
                 } else if !stage && inside(self.areas.search) {
                     self.search_editing = true;
                 } else if inside(self.areas.progress) {
-                    if let Some(dur) = self.engine.now.as_ref().map(|n| n.track.duration_secs()) {
+                    if let Some(dur) = self.engine.lan_active_device().and_then(|(_, state)| state.track.as_ref().map(|t| t.duration_ms as f64 / 1000.0))
+                        .or_else(|| self.engine.now.as_ref().map(|n| n.track.duration_secs())) {
                         let frac = (m.column - self.areas.progress.x) as f64 / self.areas.progress.width.max(1) as f64;
                         self.engine.seek_to(frac * dur);
                     }
@@ -3214,10 +3439,10 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let page_rows = (self.areas.main.height as isize - 4).max(1);
         // В сцене списка не видно: стрелки и Enter управляют плеером, а не скрытой страницей.
-        if self.stage_mode && self.engine.now.is_some() {
+        if self.stage_visible() {
             match k.code {
-                KeyCode::Up | KeyCode::Char('k') => return self.engine.set_volume(self.engine.player.volume() + 0.05),
-                KeyCode::Down | KeyCode::Char('j') => return self.engine.set_volume(self.engine.player.volume() - 0.05),
+                KeyCode::Up | KeyCode::Char('k') => return self.engine.set_volume(self.engine.playback_volume() + 0.05),
+                KeyCode::Down | KeyCode::Char('j') => return self.engine.set_volume(self.engine.playback_volume() - 0.05),
                 KeyCode::Enter => return self.engine.toggle_pause(),
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => return,
                 KeyCode::Char('g' | 'G' | 'a' | 'A' | 'L' | 'f') => return,
@@ -3225,7 +3450,12 @@ impl App {
             }
         }
         // Настройки: ←→ меняют значение (перемотка — с Shift).
-        if matches!(self.page().view, View::Settings | View::OfflineSettings) && !self.lyrics_mode && !(self.stage_mode && self.engine.now.is_some()) {
+        if matches!(
+            self.page().view,
+            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings
+        ) && !self.lyrics_mode
+            && !(self.stage_visible())
+        {
             let sel = self.page().sel;
             match k.code {
                 KeyCode::Left if !shift => return self.change_setting(sel, -1),
@@ -3234,7 +3464,7 @@ impl App {
             }
         }
         // Сетка релизов: ↑↓ — по рядам, ←→ — по карточкам (перемотка — с Shift).
-        if matches!(self.page().view, View::Releases) && !self.lyrics_mode && !(self.stage_mode && self.engine.now.is_some()) {
+        if matches!(self.page().view, View::Releases) && !self.lyrics_mode && !(self.stage_visible()) {
             let cols = self.grid_cols.max(1) as isize;
             match k.code {
                 KeyCode::Up | KeyCode::Char('k') => return self.move_sel(-cols),
@@ -3320,7 +3550,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_sel(1 << 20),
             KeyCode::Char('.') => self.jump_to_playing(),
             // Музыка на другом устройстве (Ynison) — клавиши плеера управляют им.
-            KeyCode::Left | KeyCode::Right if self.engine.yn_remote().is_some() => {
+            KeyCode::Left | KeyCode::Right if self.engine.lan_active_device().is_none() && self.engine.yn_remote().is_some() => {
                 let s = self.engine.yn_remote().map(|r| r.2);
                 if let Some(s) = s {
                     let d: i64 = match (k.code, shift) {
@@ -3333,9 +3563,9 @@ impl App {
                     self.engine.yn_remote_seek((pos + d).max(0) as u64);
                 }
             }
-            KeyCode::Char(' ') if self.engine.yn_remote().is_some() => self.engine.yn_remote_toggle(),
-            KeyCode::Char('n') if self.engine.yn_remote().is_some() => self.engine.yn_remote_skip(1),
-            KeyCode::Char('p') if self.engine.yn_remote().is_some() => self.engine.yn_remote_skip(-1),
+            KeyCode::Char(' ') if self.engine.lan_active_device().is_none() && self.engine.yn_remote().is_some() => self.engine.yn_remote_toggle(),
+            KeyCode::Char('n') if self.engine.lan_active_device().is_none() && self.engine.yn_remote().is_some() => self.engine.yn_remote_skip(1),
+            KeyCode::Char('p') if self.engine.lan_active_device().is_none() && self.engine.yn_remote().is_some() => self.engine.yn_remote_skip(-1),
             KeyCode::Left => self.engine.seek_by(if shift { -30.0 } else { -5.0 }),
             KeyCode::Right => self.engine.seek_by(if shift { 30.0 } else { 5.0 }),
             KeyCode::Enter => self.activate(),
@@ -3343,13 +3573,9 @@ impl App {
             KeyCode::Char('n') => self.engine.next(),
             KeyCode::Char('p') => self.engine.prev(),
             KeyCode::Char('Y') => self.open_devices(),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.engine.set_volume(self.engine.player.volume() + 0.05),
-            KeyCode::Char('-') | KeyCode::Char('_') => self.engine.set_volume(self.engine.player.volume() - 0.05),
-            KeyCode::Char('l') => {
-                if let Some(t) = self.engine.now.as_ref().map(|n| n.track.clone()) {
-                    self.engine.toggle_like(t);
-                }
-            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.engine.set_volume(self.engine.playback_volume() + 0.05),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.engine.set_volume(self.engine.playback_volume() - 0.05),
+            KeyCode::Char('l') => self.engine.toggle_playing_like(),
             KeyCode::Char('L') => {
                 if let Some(t) = self.target_track() {
                     self.engine.toggle_like(t);
@@ -3406,29 +3632,14 @@ impl App {
                 }
             }
             KeyCode::Char('r') => {
-                self.engine.repeat_one = !self.engine.repeat_one;
-                self.engine.player.clear_next();
-                self.engine.next_loaded = None;
-                self.engine.schedule_next();
-                self.toast(
-                    if self.engine.repeat_one {
-                        "Повтор трека: вкл"
-                    } else {
-                        "Повтор трека: выкл"
-                    }
-                    .into(),
-                );
+                let on = !self.engine.lan_active_device().map_or(self.engine.repeat_one, |(_, state)| state.repeat);
+                self.engine.set_repeat_one(on);
+                self.toast(if on { "Повтор трека: вкл" } else { "Повтор трека: выкл" }.into());
             }
             KeyCode::Char('s') => {
-                self.engine.shuffle = !self.engine.shuffle;
-                self.toast(
-                    if self.engine.shuffle {
-                        "Перемешивание: вкл"
-                    } else {
-                        "Перемешивание: выкл"
-                    }
-                    .into(),
-                );
+                let on = !self.engine.lan_active_device().map_or(self.engine.shuffle, |(_, state)| state.shuffle);
+                self.engine.set_shuffle(on);
+                self.toast(if on { "Перемешивание: вкл" } else { "Перемешивание: выкл" }.into());
             }
             KeyCode::Char('S') => {
                 if let Some(track) = self.target_track() {

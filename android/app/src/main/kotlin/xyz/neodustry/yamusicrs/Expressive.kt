@@ -27,8 +27,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.toPath
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -58,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +79,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import kotlin.random.Random
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import uniffi.yamusic_android.PlayerState
 
 /** Глифы перебора — те же, что в TUI. */
@@ -284,46 +288,84 @@ fun EqBars(playing: Boolean, color: Color, modifier: Modifier = Modifier) {
  * при отрисовке или в `derivedStateOf`: тогда каждый кадр перерисовывается лишь то, что её
  * рисует, без перекомпоновки экрана.
  */
-class PlayClock {
-    internal val frame = mutableLongStateOf(0L)
-    internal var base = 0L
-    internal var at = 0L
-    internal var running = false
-    /** Длина трека: часы не уходят за конец, пока ядро не сказало, что дальше. */
-    internal var limit = Long.MAX_VALUE
-
-    fun pos(): Long {
-        val now = frame.longValue
-        return (if (running && now > at) base + (now - at) / 1_000_000 else base).coerceAtMost(limit)
+class PlayClock internal constructor(raw: Long, running: Boolean, limit: Long, now: Long) {
+    private data class Anchor(val raw: Long, val at: Long, val running: Boolean, val limit: Long, val floor: Long) {
+        fun position(now: Long): Long {
+            val elapsed = if (running) ((now - at) / 1_000_000).coerceIn(0, 350) else 0L
+            return (raw + elapsed).coerceAtLeast(floor).coerceAtMost(limit)
+        }
     }
+
+    internal data class Pending(val target: Long, val at: Long)
+
+    internal val frame = mutableLongStateOf(now)
+    private var anchor by mutableStateOf(Anchor(raw, now, running, limit, raw))
+    internal var pending by mutableStateOf<Pending?>(null)
+        private set
+
+    internal fun sync(raw: Long, running: Boolean, limit: Long, now: Long) {
+        val previous = anchor
+        if (previous.raw == raw && previous.running == running && previous.limit == limit) return
+        val shown = previous.position(frame.longValue)
+        val floor = if (pending == null && running && previous.running && raw >= previous.raw && shown - raw in 1L..250L) {
+            shown
+        } else raw
+        anchor = Anchor(raw, now, running, limit, floor)
+        pending?.let { seek ->
+            if (previous.raw != raw && raw - seek.target in -100L..400L) pending = null
+        }
+    }
+
+    internal fun holdSeek(target: Long, now: Long) {
+        pending = Pending(target, now)
+    }
+
+    internal fun expireSeek(seek: Pending) {
+        if (pending == seek) pending = null
+    }
+
+    fun pos(): Long = pending?.target ?: anchor.position(frame.longValue)
 }
 
 @Composable
 fun rememberPlayClock(s: PlayerState): PlayClock {
-    val c = remember { PlayClock() }
+    val output = s.lanOutput?.id
+    val remoteIndex = s.queuePos.takeIf { output != null }
+    val raw = s.positionMs.toLong()
     val running = !s.paused && !s.loading && s.track != null
-    LaunchedEffect(s.positionMs, s.track?.id, running) {
-        c.base = s.positionMs.toLong()
-        c.at = System.nanoTime()
-        c.running = running
-        c.limit = s.track?.durationMs?.toLong()?.takeIf { it > 0 } ?: Long.MAX_VALUE
-        c.frame.longValue = c.at
+    val limit = s.track?.durationMs?.toLong()?.takeIf { it > 0 } ?: Long.MAX_VALUE
+    val c = remember(s.track?.id, s.playbackToken, s.loading, output, remoteIndex) {
+        PlayClock(raw, running, limit, System.nanoTime())
     }
-    LaunchedEffect(running) {
+    SideEffect { c.sync(raw, running, limit, System.nanoTime()) }
+    LaunchedEffect(c, running) {
         while (running) withFrameNanos { c.frame.longValue = it }
+    }
+    LaunchedEffect(c) {
+        snapshotFlow { c.pending }.collectLatest { seek ->
+            if (seek != null) {
+                delay(2500)
+                c.expireSeek(seek)
+            }
+        }
     }
     return c
 }
 
-/**
- * Волна активной части, как в quickshell (`assets/shaders/wave.frag`) и у MD3E: синусоида
- * толщиной `thick` со скруглёнными концами; цвет — градиент c0 → c1, смешанный в OkLab.
- */
-internal const val WAVE_AGSL = """
+internal enum class TrackProgressStyle(val label: String) {
+    Straight("Прямая"),
+    Wave("Волна"),
+    Shapes("Фигуры"),
+    Uwu("UwUwUwUwU"),
+}
+
+/** Активная дорожка с общей толщиной штриха и градиентом в OkLab. */
+internal const val TRACK_PROGRESS_AGSL = """
 uniform float2 size;
 uniform float amp;
 uniform float wavelength;
-uniform float phase;
+uniform float turn;
+uniform float pattern;
 uniform float thick;
 uniform half4 c0;
 uniform half4 c1;
@@ -353,28 +395,109 @@ float3 fromOklab(float3 c) {
                          dot(lms, float3(-1.2684380046, 2.6097574011, -0.3413193965)),
                          dot(lms, float3(-0.0041960863, -0.7034186147, 1.7076147010))));
 }
-float wave(float x) { return size.y * 0.5 + amp * sin(TAU * (x / wavelength - phase)); }
-float slopeAt(float x) { return amp * TAU / wavelength * cos(TAU * (x / wavelength - phase)); }
+float wave(float x) { return size.y * 0.5 + amp * sin(TAU * (x / wavelength - turn * 16.0)); }
+float slopeAt(float x) { return amp * TAU / wavelength * cos(TAU * (x / wavelength - turn * 16.0)); }
 
-half4 main(float2 p) {
-    float r = thick * 0.5;
-    float x0 = r + 0.5;
-    float x1 = size.x - r - 0.5;
+float waveDistance(float2 p, float x0, float x1) {
     float2 e0 = float2(x0, wave(x0));
     float2 e1 = float2(x1, wave(x1));
     float2 t0 = normalize(float2(1.0, slopeAt(x0)));
     float2 t1 = normalize(float2(1.0, slopeAt(x1)));
-    float d;
     if (dot(p - e0, t0) < 0.0) {
-        d = distance(p, e0);
-    } else if (dot(p - e1, t1) > 0.0) {
-        d = distance(p, e1);
-    } else {
-        float x = clamp(p.x, x0, x1);
-        float sl = slopeAt(x);
-        d = abs(p.y - wave(x)) / sqrt(1.0 + sl * sl);
+        return distance(p, e0);
     }
-    float a = clamp(r - d + 0.5, 0.0, 1.0);
+    if (dot(p - e1, t1) > 0.0) {
+        return distance(p, e1);
+    }
+    float x = clamp(p.x, x0, x1);
+    float slope = slopeAt(x);
+    return abs(p.y - wave(x)) / sqrt(1.0 + slope * slope);
+}
+
+float segmentDistanceSquared(float2 p, float2 a, float2 b) {
+    float2 edge = b - a;
+    float2 delta = p - a;
+    float2 nearest = delta - edge * clamp(dot(delta, edge) / max(dot(edge, edge), 0.00001), 0.0, 1.0);
+    return dot(nearest, nearest);
+}
+
+float shapeDistance(float2 p, float index, float2 spin) {
+    float kind = mod(index, 4.0);
+    if (kind < 1.0) {
+        return length(p) - thick * 1.7;
+    }
+    float2 local = float2(dot(p, spin), dot(p, float2(-spin.y, spin.x)));
+    if (kind < 2.0) {
+        float2 edge = abs(local) - thick * 1.33;
+        return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0);
+    }
+    if (kind < 3.0) {
+        // Отражение в первый квадрант сводит две диагонали к одному отрезку.
+        return sqrt(segmentDistanceSquared(abs(local), float2(0.0), float2(thick * 1.17)));
+    }
+    float2 upper = float2(local.x, abs(local.y));
+    float2 corner = thick * float2(-0.88, 1.5242);
+    float d = sqrt(min(
+        segmentDistanceSquared(upper, float2(corner.x, 0.0), corner),
+        segmentDistanceSquared(upper, corner, float2(thick * 1.76, 0.0))
+    ));
+    float edge = max(-local.x, 0.5 * local.x + 0.8660254 * upper.y);
+    return edge <= thick * 0.88 ? -d : d;
+}
+
+float coverShape(float distance, float behind) {
+    float radius = thick * 0.5;
+    float stroke = clamp(radius - abs(distance) + 0.5, 0.0, 1.0);
+    float mask = clamp(radius - distance + 0.5, 0.0, 1.0);
+    return stroke + (1.0 - mask) * behind;
+}
+
+float shapesCoverage(float2 p) {
+    // Центры стоят на месте. Граница прогресса открывает готовые фигуры по мере движения.
+    float pitch = thick * 3.1;
+    float fromFirst = p.x - (thick * 2.2 + 0.5);
+    float index = max(0.0, floor(fromFirst / pitch + 0.5));
+    float2 local = float2(fromFirst - index * pitch, p.y - size.y * 0.5);
+    float angle = TAU * turn;
+    float2 spin = float2(cos(angle), sin(angle));
+    // У каждой фигуры контур вырезает из следующей свой силуэт.
+    float right = shapeDistance(local - float2(pitch, 0.0), index + 1.0, spin);
+    float coverage = coverShape(shapeDistance(local, index, spin), coverShape(right, 0.0));
+    if (index > 0.0) {
+        coverage = coverShape(shapeDistance(local + float2(pitch, 0.0), index - 1.0, spin), coverage);
+    }
+    return coverage;
+}
+
+float uwuDistance(float2 p) {
+    float pitch = thick * 3.35;
+    float fromFirst = p.x - (thick * 1.51 + 0.5);
+    float index = max(0.0, floor(fromFirst / pitch + 0.5));
+    float2 local = float2(abs(fromFirst - index * pitch), p.y - size.y * 0.5);
+    if (mod(index, 2.0) < 1.0) {
+        float radius = thick * 0.95;
+        if (local.y >= 0.0) return abs(length(local) - radius);
+        return sqrt(segmentDistanceSquared(local, float2(radius, -thick * 1.45), float2(radius, 0.0)));
+    }
+    float2 valley = thick * float2(0.52, 0.76);
+    return sqrt(min(
+        segmentDistanceSquared(local, float2(0.0, -thick * 0.30), valley),
+        segmentDistanceSquared(local, valley, thick * float2(1.03, -0.58))
+    ));
+}
+
+half4 main(float2 p) {
+    float r = thick * 0.5;
+    float x0 = r + 0.5;
+    float x1 = max(x0, size.x - r - 0.5);
+    float a;
+    if (pattern > 1.5) {
+        a = clamp(r - uwuDistance(p) + 0.5, 0.0, 1.0);
+    } else if (pattern > 0.5) {
+        a = shapesCoverage(p);
+    } else {
+        a = clamp(r - waveDistance(p, x0, x1) + 0.5, 0.0, 1.0);
+    }
     float t = clamp((p.x - x0) / max(x1 - x0, 1.0), 0.0, 1.0);
     float3 c = fromOklab(mix(oklab(float3(c0.rgb)), oklab(float3(c1.rgb)), t));
     return half4(half3(c * a), half(a));
@@ -382,114 +505,154 @@ half4 main(float2 p) {
 """
 
 /**
- * Перемотка как в quickshell: активная часть — волна (шейдер, на Android < 13 — плоская),
- * дальше плоская дорожка, стоп в конце, ручка худеет при нажатии. Волна бежит на длину
- * в секунду, амплитуда плавно появляется и гаснет; всё это — только перерисовка.
+ * Стили применяются к активной дорожке. Анимация меняет только параметры шейдера.
  */
 @Composable
-fun WavySeek(clock: PlayClock, durationMs: Long, playing: Boolean, onSeek: (Long) -> Unit, modifier: Modifier = Modifier) {
+internal fun TrackSeek(
+    clock: PlayClock,
+    durationMs: Long,
+    playing: Boolean,
+    canSeek: Boolean,
+    style: TrackProgressStyle,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val dur = durationMs.coerceAtLeast(1)
-    var drag by remember { mutableStateOf<Float?>(null) }
-    val amp = remember { Animatable(0f) }
-    val moving = playing && drag == null
-    LaunchedEffect(moving) { amp.animateTo(if (moving) 1f else 0f, tween(500)) }
-    // Фаза волны — свой кадровый счётчик: бежит, пока волна видна.
-    val phase = remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(moving) {
-        var last = 0L
-        while (moving || amp.value > 0f) {
-            withFrameNanos { now ->
-                if (last != 0L) phase.floatValue = (phase.floatValue + (now - last) / 1e9f) % 1f
-                last = now
+    var drag by remember(clock, dur) { mutableStateOf<Float?>(null) }
+    val dragging by remember(clock, dur) { derivedStateOf { drag != null } }
+    val gesture = if (canSeek && durationMs > 0) Modifier.pointerInput(clock, dur) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val width = size.width.coerceAtLeast(1)
+            down.consume()
+            drag = (down.position.x / width).coerceIn(0f, 1f)
+            try {
+                while (true) {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.isConsumed) break
+                    val fraction = (change.position.x / width).coerceIn(0f, 1f)
+                    change.consume()
+                    drag = fraction
+                    if (!change.pressed) {
+                        val target = (fraction * dur).toLong().coerceAtMost((dur - 500).coerceAtLeast(0))
+                        clock.holdSeek(target, System.nanoTime())
+                        onSeek(target)
+                        break
+                    }
+                }
+            } finally {
+                drag = null
             }
         }
-    }
-    val shader = remember { if (Build.VERSION.SDK_INT >= 33) RuntimeShader(WAVE_AGSL) else null }
-    // Кисть — одна на шейдер, а не новая на каждый кадр.
-    val waveBrush = remember(shader) { shader?.let { ShaderBrush(it) } }
-    val c0 = MaterialTheme.colorScheme.primary
-    val c1 = MaterialTheme.colorScheme.secondary
-    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
-    val density = LocalDensity.current
-    val (trackH, gap, waveAmp, wavelength) = with(density) { listOf(5.dp.toPx(), 6.dp.toPx(), 3.dp.toPx(), 36.dp.toPx()) }
+    } else Modifier
     Column(modifier) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(32.dp)
-                .pointerInput(dur) {
-                    detectTapGestures { o -> onSeek(((o.x / size.width).coerceIn(0f, 1f) * dur).toLong()) }
-                }
-                .pointerInput(dur) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { o -> drag = (o.x / size.width).coerceIn(0f, 1f) },
-                        onDragEnd = {
-                            drag?.let { onSeek((it * dur).toLong()) }
-                            drag = null
-                        },
-                        onDragCancel = { drag = null },
-                    ) { change, _ ->
-                        change.consume()
-                        drag = (change.position.x / size.width).coerceIn(0f, 1f)
-                    }
-                }
-                .drawBehind {
-                    val frac = drag ?: (clock.pos().toFloat() / dur).coerceIn(0f, 1f)
-                    val cy = size.height / 2f
-                    val cx = frac * size.width
-                    val handleW = if (drag != null) 2.dp.toPx() else 4.dp.toPx()
-                    // Неактивная дорожка и стоп в конце
-                    val inactiveStart = (cx + gap).coerceAtMost(size.width)
-                    if (inactiveStart < size.width) {
-                        drawRoundRect(
-                            track,
-                            topLeft = Offset(inactiveStart, cy - trackH / 2),
-                            size = Size(size.width - inactiveStart, trackH),
-                            cornerRadius = CornerRadius(trackH / 2),
-                        )
-                    }
-                    drawCircle(c1, radius = 2.dp.toPx(), center = Offset(size.width - 2.dp.toPx(), cy))
-                    // Активная часть: волна до ручки
-                    val activeEnd = (cx - gap).coerceAtLeast(0f)
-                    if (activeEnd > trackH) {
-                        val a = waveAmp * amp.value
-                        if (shader != null && waveBrush != null && Build.VERSION.SDK_INT >= 33) {
-                            val h = 2 * waveAmp + trackH + 2
-                            shader.setFloatUniform("size", activeEnd, h)
-                            shader.setFloatUniform("amp", a)
-                            shader.setFloatUniform("wavelength", wavelength)
-                            shader.setFloatUniform("phase", phase.floatValue)
-                            shader.setFloatUniform("thick", trackH)
-                            shader.setFloatUniform("c0", c0.red, c0.green, c0.blue, 1f)
-                            shader.setFloatUniform("c1", c1.red, c1.green, c1.blue, 1f)
-                            translate(0f, cy - h / 2) {
-                                drawRect(waveBrush, size = Size(activeEnd, h))
-                            }
-                        } else {
-                            drawRoundRect(
-                                Brush.horizontalGradient(listOf(c0, c1), endX = activeEnd),
-                                topLeft = Offset(0f, cy - trackH / 2),
-                                size = Size(activeEnd, trackH),
-                                cornerRadius = CornerRadius(trackH / 2),
-                            )
-                        }
-                    }
-                    // Ручка
-                    drawRoundRect(
-                        c1,
-                        topLeft = Offset(cx - handleW / 2, cy - 11.dp.toPx()),
-                        size = Size(handleW, 22.dp.toPx()),
-                        cornerRadius = CornerRadius(handleW / 2),
-                    )
-                },
+        TrackProgress(
+            style = style,
+            fraction = { drag ?: clock.pos().toFloat() / dur },
+            playing = playing,
+            pressed = dragging,
+            modifier = gesture,
         )
         Row(Modifier.fillMaxWidth()) {
-            val shown by remember(dur) { derivedStateOf { (drag?.let { (it * dur).toLong() } ?: clock.pos()) / 1000 } }
+            val shown by remember(clock, dur) { derivedStateOf { (drag?.let { (it * dur).toLong() } ?: clock.pos()) / 1000 } }
             Text(time(shown * 1000), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.weight(1f))
             Text(time(durationMs), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
+}
+
+@Composable
+internal fun TrackProgress(
+    style: TrackProgressStyle,
+    fraction: () -> Float,
+    playing: Boolean,
+    modifier: Modifier = Modifier,
+    pressed: Boolean = false,
+) {
+    val amp = remember { Animatable(0f) }
+    val shader = remember { if (Build.VERSION.SDK_INT >= 33) RuntimeShader(TRACK_PROGRESS_AGSL) else null }
+    val brush = remember(shader) { shader?.let { ShaderBrush(it) } }
+    val moving = shader != null && playing && !pressed
+    val wave = style == TrackProgressStyle.Wave
+    val shapes = style == TrackProgressStyle.Shapes
+    val pattern = when (style) {
+        TrackProgressStyle.Shapes -> 1f
+        TrackProgressStyle.Uwu -> 2f
+        else -> 0f
+    }
+    LaunchedEffect(moving, wave) {
+        if (wave) amp.animateTo(if (moving) 1f else 0f, tween(500)) else amp.snapTo(0f)
+    }
+    val turn = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(moving, wave, shapes) {
+        var last = 0L
+        while ((wave && amp.value > 0f) || (moving && (wave || shapes))) {
+            withFrameNanos { now ->
+                if (last != 0L) turn.floatValue = (turn.floatValue + (now - last) / 16e9f) % 1f
+                last = now
+            }
+        }
+    }
+    val c0 = MaterialTheme.colorScheme.primary
+    val c1 = MaterialTheme.colorScheme.secondary
+    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
+    val density = LocalDensity.current
+    val (trackH, gap, waveAmp, wavelength) = with(density) { listOf(5.dp.toPx(), 6.dp.toPx(), 3.dp.toPx(), 36.dp.toPx()) }
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .then(modifier)
+            .drawBehind {
+                val frac = fraction().coerceIn(0f, 1f)
+                val cy = size.height / 2f
+                val cx = frac * size.width
+                val handleW = minOf(size.width, if (pressed) 2.dp.toPx() else 4.dp.toPx())
+                // Неактивная дорожка и стоп в конце
+                val inactiveStart = (cx + gap).coerceAtMost(size.width)
+                if (inactiveStart < size.width) {
+                    drawRoundRect(
+                        track,
+                        topLeft = Offset(inactiveStart, cy - trackH / 2),
+                        size = Size(size.width - inactiveStart, trackH),
+                        cornerRadius = CornerRadius(trackH / 2),
+                    )
+                }
+                drawCircle(c1, radius = 2.dp.toPx(), center = Offset(size.width - 2.dp.toPx(), cy))
+                val activeEnd = (cx - gap).coerceAtLeast(0f)
+                if (activeEnd > (if (pattern > 0f) 0f else trackH)) {
+                    if (shader != null && brush != null && Build.VERSION.SDK_INT >= 33) {
+                        val h = if (pattern > 0f) size.height else 2 * waveAmp + trackH + 2
+                        shader.setFloatUniform("size", activeEnd, h)
+                        shader.setFloatUniform("amp", if (wave) waveAmp * amp.value else 0f)
+                        shader.setFloatUniform("wavelength", wavelength)
+                        shader.setFloatUniform("turn", if (wave || shapes) turn.floatValue else 0f)
+                        shader.setFloatUniform("pattern", pattern)
+                        shader.setFloatUniform("thick", trackH)
+                        shader.setFloatUniform("c0", c0.red, c0.green, c0.blue, 1f)
+                        shader.setFloatUniform("c1", c1.red, c1.green, c1.blue, 1f)
+                        translate(0f, cy - h / 2) {
+                            drawRect(brush, size = Size(activeEnd, h))
+                        }
+                    } else {
+                        drawRoundRect(
+                            Brush.horizontalGradient(listOf(c0, c1), endX = activeEnd),
+                            topLeft = Offset(0f, cy - trackH / 2),
+                            size = Size(activeEnd, trackH),
+                            cornerRadius = CornerRadius(trackH / 2),
+                        )
+                    }
+                }
+                // Ручка
+                drawRoundRect(
+                    c1,
+                    topLeft = Offset((cx - handleW / 2).coerceIn(0f, size.width - handleW), cy - 11.dp.toPx()),
+                    size = Size(handleW, 22.dp.toPx()),
+                    cornerRadius = CornerRadius(handleW / 2),
+                )
+            },
+    )
 }
 
 /** Картинка по https; пока грузится — тонированная подложка. */

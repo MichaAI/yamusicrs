@@ -5,6 +5,7 @@ pub mod kitty;
 pub mod term;
 pub mod theme;
 mod view;
+pub(crate) use view::displayed_track;
 
 use std::time::{Duration, Instant};
 

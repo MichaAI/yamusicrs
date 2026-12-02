@@ -230,6 +230,34 @@ class YaApp : Application(), CoreListener {
 
     private fun prefs() = getSharedPreferences("ui", MODE_PRIVATE)
 
+    private val progressStyle by lazy {
+        val saved = prefs().getString("track_progress_style", null)
+        androidx.compose.runtime.mutableStateOf(
+            TrackProgressStyle.entries.firstOrNull { it.name == saved } ?: TrackProgressStyle.Wave,
+        )
+    }
+
+    internal fun trackProgressStyle(): TrackProgressStyle = progressStyle.value
+
+    internal fun setTrackProgressStyle(style: TrackProgressStyle) {
+        progressStyle.value = style
+        prefs().edit().putString("track_progress_style", style.name).apply()
+    }
+
+    private val divider by lazy {
+        val saved = prefs().getString("settings_divider", null)
+        androidx.compose.runtime.mutableStateOf(
+            SettingsDivider.entries.firstOrNull { it.name == saved } ?: SettingsDivider.Space,
+        )
+    }
+
+    internal fun settingsDivider(): SettingsDivider = divider.value
+
+    internal fun setSettingsDivider(value: SettingsDivider) {
+        divider.value = value
+        prefs().edit().putString("settings_divider", value.name).apply()
+    }
+
     /** Обложка анонса во всю высоту карточки, без отступа (настройка «Вид»). */
     private val flushState by lazy { androidx.compose.runtime.mutableStateOf(prefs().getBoolean("flush_covers", false)) }
     fun flushCovers(): Boolean = flushState.value
@@ -449,8 +477,18 @@ class YaApp : Application(), CoreListener {
         artist.value = card
     }
 
+    private val lanMulticastLock by lazy {
+        getSystemService(android.net.wifi.WifiManager::class.java)?.createMulticastLock("yamusicrs-lan")
+            ?.apply { setReferenceCounted(false) }
+    }
+
     override fun onSettings(settings: SettingsData) {
         this.settings.value = settings
+        lanMulticastLock?.let { lock ->
+            val listening = settings.lanFingerprint != null
+            if (listening && !lock.isHeld) lock.acquire()
+            if (!listening && lock.isHeld) lock.release()
+        }
         Viz.core = core
         Viz.kind = settings.visualizer
     }

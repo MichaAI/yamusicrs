@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use yamusic_core::audio::spectrum::{MAX_BARS, SpectrumFrame};
+
 /// Параметры блоба: четыре цвета палитры (0..255), фаза анимации и «энергия» (0..1).
 #[derive(Clone, Copy)]
 pub struct Blob {
@@ -17,14 +19,11 @@ pub struct Blob {
     pub bars_only: bool,
 }
 
-/// Число столбиков спектра.
-pub const BARS: usize = 32;
-
-/// Спектр в полосе кадра: `rect` = (x0, y0, x1, y1) в долях кадра, `levels` 0..1.
+/// Спектр в полосе кадра: `rect` = (x0, y0, x1, y1) в долях кадра, `frame` содержит уровни 0..1.
 #[derive(Clone, Copy)]
 pub struct Bars {
     pub rect: [f32; 4],
-    pub levels: [f32; BARS],
+    pub frame: SpectrumFrame,
 }
 
 impl Blob {
@@ -100,10 +99,10 @@ fn cpu_blob(w: u32, h: u32, b: &Blob) -> Vec<u8> {
 /// Расстояние до столбика `i` (скруглённая капсула), `dy` сдвигает его вниз — для тени.
 fn bar_sd(u: f32, v: f32, aspect: f32, b: &Bars, i: usize, dy: f32) -> f32 {
     let [x0, y0, x1, y1] = b.rect;
-    let slot = (x1 - x0) / BARS as f32;
+    let slot = (x1 - x0) / b.frame.count as f32;
     let bw = slot * aspect * 0.62;
     let cx = x0 + (i as f32 + 0.5) * slot;
-    let hgt = (b.levels[i] * (y1 - y0)).max(bw);
+    let hgt = (b.frame.levels[i] * (y1 - y0)).max(bw);
     let (dx, dy) = ((u - cx) * aspect, v - dy - (y1 - hgt * 0.5));
     let q = (dx.abs() - bw * 0.5 + bw * 0.5, dy.abs() - hgt * 0.5 + bw * 0.5);
     (q.0.max(0.0).powi(2) + q.1.max(0.0).powi(2)).sqrt() + q.0.max(q.1).min(0.0) - bw * 0.5
@@ -113,10 +112,10 @@ fn bar_sd(u: f32, v: f32, aspect: f32, b: &Bars, i: usize, dy: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn with_bars(mut px: [f32; 4], u: f32, v: f32, aspect: f32, h: f32, b: &Bars, c: &[[f32; 3]; 4], shadow: bool) -> [f32; 4] {
     let [x0, y0, x1, y1] = b.rect;
-    let slot = (x1 - x0) / BARS as f32;
+    let slot = (x1 - x0) / b.frame.count as f32;
     let bw = slot * aspect * 0.62;
     let xu = (u - x0) / slot;
-    if !(0.0..BARS as f32).contains(&xu) || v < y0 || v > y1 + bw * 0.5 {
+    if !(0.0..b.frame.count as f32).contains(&xu) || v < y0 || v > y1 + bw * 0.5 {
         return px;
     }
     let i = xu.floor() as usize;
@@ -359,12 +358,13 @@ impl Gpu {
         for v in r {
             u.extend_from_slice(&v.to_le_bytes());
         }
-        let lv = b.bars.map_or([0.0; BARS], |x| x.levels);
+        let lv = b.bars.map_or([0.0; MAX_BARS], |bars| bars.frame.levels);
         for v in lv {
             u.extend_from_slice(&v.to_le_bytes());
         }
         let shadow = b.bars.is_some() && !b.bars_only;
-        for v in [if b.bars_only { 1.0f32 } else { 0.0 }, if shadow { 1.0 } else { 0.0 }, 0.0, 0.0] {
+        let count = b.bars.map_or(0.0, |bars| bars.frame.count as f32);
+        for v in [if b.bars_only { 1.0f32 } else { 0.0 }, if shadow { 1.0 } else { 0.0 }, count, 0.0] {
             u.extend_from_slice(&v.to_le_bytes());
         }
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {

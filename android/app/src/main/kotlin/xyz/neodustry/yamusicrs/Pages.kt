@@ -4,6 +4,7 @@ package xyz.neodustry.yamusicrs
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.SeekableTransitionState
 import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.Animatable
@@ -22,7 +23,11 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.boundsInWindow
@@ -31,7 +36,16 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
@@ -51,6 +65,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,6 +78,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +86,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.unit.sp
@@ -1268,7 +1287,9 @@ private fun LazyListScope.albumRow(app: YaApp, nav: Nav, title: String, albums: 
 }
 
 fun LazyGridScope.albumGrid(app: YaApp, nav: Nav, albums: List<AlbumItem>) {
-    items(albums, key = { it.id }) { a -> AlbumCard(app, a, null) { nav.album(a.id, a.title) } }
+    items(albums, key = { it.id }) { a ->
+        Box(Modifier.animateItem()) { AlbumCard(app, a, null) { nav.album(a.id, a.title) } }
+    }
 }
 
 /**
@@ -1492,14 +1513,18 @@ fun ArtistCircle(app: YaApp, a: ArtistItem, onClick: () -> Unit) {
 @Composable
 fun SearchTab(app: YaApp, nav: Nav) {
     var query by rememberSaveable { mutableStateOf("") }
+    var submittedQuery by rememberSaveable { mutableStateOf("") }
     var pageId by rememberSaveable { mutableStateOf<Long?>(null) }
     val pages by app.pages.collectAsStateWithLifecycle()
     val settings by app.settings.collectAsStateWithLifecycle()
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
     fun run(q: String) {
         val text = q.trim()
         if (text.isEmpty()) return
+        focus.clearFocus()
         query = text
         pageId?.let { app.closePage(it.toULong()) }
+        submittedQuery = text
         pageId = app.core.search(text).toLong()
     }
     // Строка поиска — внизу, под большим пальцем: над мини-плеером, а с клавиатурой — прямо над ней.
@@ -1515,16 +1540,21 @@ fun SearchTab(app: YaApp, nav: Nav) {
     ) {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Header("Поиск", "") {}
-            val id = pageId?.toULong()
-            when (val p = id?.let { pages[it] }) {
-                null -> if (id != null) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator(Modifier.size(72.dp)) }
-                } else {
-                    SearchHistory(app, settings?.searchHistory.orEmpty(), ::run)
+            val text = query.trim()
+            val id = pageId?.toULong()?.takeIf { text == submittedQuery }
+            when {
+                text.isEmpty() -> SearchHistory(app, settings?.searchHistory.orEmpty(), ::run)
+                id == null -> Empty("Поиск по новому запросу") {
+                    TextButton(onClick = { run(text) }) { Text("Найти") }
                 }
-                is Page.Search -> SearchResults(app, nav, p, Source.Page(id))
-                is Page.Failed -> Empty(p.error) { TextButton(onClick = { run(query) }) { Text("Повторить") } }
-                else -> {}
+                else -> when (val p = pages[id]) {
+                    is Page.Search -> key(id) { SearchResults(app, nav, p, Source.Page(id)) }
+                    is Page.Failed -> Empty(p.error) { TextButton(onClick = { run(submittedQuery) }) { Text("Повторить") } }
+                    null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        LoadingIndicator(Modifier.size(72.dp))
+                    }
+                    else -> {}
+                }
             }
         }
         // Подъём над клавиатурой считается в фазе layout: пока она выезжает, вкладка не рекомпозируется каждый кадр.
@@ -1533,7 +1563,11 @@ fun SearchTab(app: YaApp, nav: Nav) {
         }) {
             SearchPill(query, {
                 query = it
-                if (it.isEmpty()) pageId?.let { id -> app.closePage(id.toULong()); pageId = null }
+                if (it.isBlank()) {
+                    pageId?.let { id -> app.closePage(id.toULong()) }
+                    pageId = null
+                    submittedQuery = ""
+                }
             }, "Треки, альбомы, исполнители", onSubmit = { run(query) }, floating = true)
         }
     }
@@ -1971,29 +2005,53 @@ private val SWITCH_FADES = listOf(0f, 0.4f, 0.8f, 1.5f)
 private val CACHE_LIMITS = listOf(0.5f, 1f, 2f, 5f)
 private val SMART_LIMITS = listOf(1f, 2f, 5f, 10f, 20f)
 
+enum class SettingsPage { Main, Offline, Spectrum, Protocols, TrackProgress }
+
+internal enum class SettingsDivider(val label: String) {
+    Space("Пробел"),
+    Line("Линия"),
+    Dots("Точки"),
+}
+
+private val LocalSettingsDivider = compositionLocalOf { SettingsDivider.Space }
+
 @Composable
-fun SettingsTab(app: YaApp, sub: Boolean, setSub: (Boolean) -> Unit, pull: () -> Float) {
+fun SettingsTab(app: YaApp, transition: Transition<SettingsPage>, navigate: (SettingsPage) -> Unit) {
     val st by app.settings.collectAsStateWithLifecycle()
-    val s: SettingsData = st ?: return
-    AnimatedContent(
-        sub,
-        // Жест «назад» из подменю чуть сдвигает его за пальцем.
-        modifier = Modifier.graphicsLayer { translationX = pull() * size.width * 0.12f },
+    val s = st
+    if (s == null) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Header("Настройки", "") {}
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
+        }
+        return
+    }
+    transition.AnimatedContent(
+        modifier = Modifier.fillMaxSize().clipToBounds(),
         transitionSpec = {
-            val dir = if (targetState) 1 else -1
+            val dir = if (targetState == SettingsPage.Main) -1 else 1
             (slideInHorizontally { it * dir / 4 } + fadeIn()) togetherWith (slideOutHorizontally { -it * dir / 4 } + fadeOut())
         },
-        label = "settingsSub",
-    ) { inSub ->
-        if (inSub) OfflineSettings(app, s) { setSub(false) } else MainSettings(app, s) { setSub(true) }
+    ) { page ->
+        CompositionLocalProvider(LocalSettingsDivider provides app.settingsDivider()) {
+            when (page) {
+                SettingsPage.Main -> MainSettings(app, s, navigate)
+                SettingsPage.Offline -> OfflineSettings(app, s) { navigate(SettingsPage.Main) }
+                SettingsPage.Spectrum -> SpectrumSettings(app, s) { navigate(SettingsPage.Main) }
+                SettingsPage.Protocols -> ProtocolSettings(app, s) { navigate(SettingsPage.Main) }
+                SettingsPage.TrackProgress -> TrackProgressSettings(app.trackProgressStyle(), app::setTrackProgressStyle) {
+                    navigate(SettingsPage.Main)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
+private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -> Unit) {
     Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
         Header("Настройки", "") {}
-        Section("Звук") {
+        Section("Звук", "Качество стрима, громкость и переходы между треками.") {
             Group("Качество", qualityHint(s.quality, "Авто — формат выбирает Яндекс по скорости сети")) {
                 Segments(QUALITIES.map { it.second }, QUALITIES.indexOfFirst { it.first == s.quality }.coerceAtLeast(0), {
                     app.core.setQuality(QUALITIES[it].first)
@@ -2061,7 +2119,7 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
                 }
             }
         }
-        Section("Воспроизведение") {
+        Section("Воспроизведение", "Как запускаются треки, что играет после списка и что попадает в историю.") {
             Group(null, null) {
                 Toggle("Быстрый старт",
                     if (s.fastStart) "Из сети трек начинает играть в AAC, lossless подменяет его без паузы; следующие треки прогреваются заранее"
@@ -2088,14 +2146,14 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
                 ) { app.core.setReportPlays(it) }
             }
         }
-        Section("Пресейвы") {
+        Section("Пресейвы", "Когда напоминать о выходе сохранённых заранее релизов.") {
             val ctx = androidx.compose.ui.platform.LocalContext.current
             var hour by remember { mutableIntStateOf(ReleaseAlarms.hour(ctx)) }
             Group("Уведомление о выходе", "В день выхода в $hour:00 — релизы выходят в полночь по Москве, ночью не будим") {
                 HourSlider("В", hour) { hour = it; ReleaseAlarms.setHour(ctx, it) }
             }
         }
-        Section("Экспорт треков") {
+        Section("Экспорт треков", "Куда сохранять файлы, чтобы открыть их в других плеерах.") {
             val mode by app.exportMode.collectAsStateWithLifecycle()
             val tree by app.exportTree.collectAsStateWithLifecycle()
             val pickFolder = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -2116,7 +2174,7 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
                 }, Modifier.fillMaxWidth())
             }
         }
-        Section("Устройства и сеть") {
+        Section("Устройства и сеть", "Воспроизведение на других устройствах, музыка без сети и работа в фоне.") {
             Group(null, null) {
                 SubmenuRow(
                     "Офлайн и докачка",
@@ -2125,12 +2183,10 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
                         s.smartDownload -> "Треки для офлайн-волны докачиваются: ${"%.1f".format(s.smartUsedGb)} из ${s.smartLimitGb.toInt()} ГБ"
                         else -> "Офлайн-режим, докачка треков для офлайн-волны"
                     },
-                ) { openSub() }
+                ) { navigate(SettingsPage.Offline) }
             }
             Group(null, null) {
-                Toggle("Слушать на других устройствах", s.ynisonStatus.replaceFirstChar { it.uppercase() }.let {
-                    if (s.ynison) "Ynison: $it" else "Выключено — другие устройства не видят это и не управляют им"
-                }, s.ynison) { app.core.setYnison(it) }
+                SubmenuRow("Протоколы", "Локальная сеть и Ynison") { navigate(SettingsPage.Protocols) }
             }
             Group(null, null) {
                 val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -2148,16 +2204,25 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
                 ) { if (!free) askBackground(ctx, onlyOnce = false) }
             }
         }
-        Section("Вид") {
-            Group("Фон плеера", when (s.visualizer) {
-                "spectrum" -> "Спектр — столбики по звучанию"
-                "both" -> "Оба — столбики по звучанию поверх блоба"
-                else -> "Блоб — мягкие пятна цвета обложки"
-            }) {
-                val kinds = listOf("blob", "spectrum", "both")
-                Segments(listOf("Блоб", "Спектр", "Оба"), kinds.indexOf(s.visualizer).coerceAtLeast(0), {
-                    app.core.setVisualizer(kinds[it])
-                }, Modifier.fillMaxWidth())
+        Section("Вид", "Оформление плеера, обложек и меню настроек.") {
+            Group("Разделители в меню", "Как оформить промежутки между пунктами настроек.") {
+                val options = SettingsDivider.entries
+                Segments(
+                    options.map { it.label },
+                    app.settingsDivider().ordinal,
+                    { app.setSettingsDivider(options[it]) },
+                    Modifier.fillMaxWidth(),
+                )
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                SubmenuRow("Полоса прогресса трека", "Текущий стиль — «${app.trackProgressStyle().label}»") {
+                    navigate(SettingsPage.TrackProgress)
+                }
+            }
+            Group(null, null) {
+                SubmenuRow("Визуализация", "Фон плеера, столбики и сглаживание") {
+                    navigate(SettingsPage.Spectrum)
+                }
             }
             Group(null, null) {
                 Toggle("Обложки анонсов без отступа",
@@ -2201,7 +2266,232 @@ private fun MainSettings(app: YaApp, s: SettingsData, openSub: () -> Unit) {
     }
 }
 
+@Composable
+internal fun TrackProgressSettings(
+    selected: TrackProgressStyle,
+    select: (TrackProgressStyle) -> Unit,
+    back: () -> Unit,
+) {
+    var demoPosition by remember { mutableFloatStateOf(0.72f) }
+    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
+        TopBar("Полоса прогресса трека", back)
+        Column(Modifier.selectableGroup()) {
+            Section("Стиль полосы", "Подвигайте любой образец, чтобы сравнить все стили. Выберите стиль нажатием на его название.") {
+                for (style in TrackProgressStyle.entries) {
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .heightIn(min = 40.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .selectable(selected = selected == style, role = Role.RadioButton, onClick = { select(style) }),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(style.label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            RadioButton(selected == style, onClick = null, modifier = Modifier.padding(vertical = 6.dp))
+                        }
+                        TrackProgressPreview(style, position = { demoPosition }, move = { demoPosition = it })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackProgressPreview(style: TrackProgressStyle, position: () -> Float, move: (Float) -> Unit) {
+    var dragging by remember(style) { mutableStateOf(false) }
+    val onMove by rememberUpdatedState(move)
+    TrackProgress(
+        style = style,
+        fraction = position,
+        playing = true,
+        pressed = dragging,
+        modifier = Modifier
+            .semantics {
+                contentDescription = "Образец «${style.label}»"
+                progressBarRangeInfo = ProgressBarRangeInfo(position(), 0f..1f)
+                setProgress {
+                    onMove(it.coerceIn(0f, 1f))
+                    true
+                }
+            }
+            .pointerInput(style) {
+                detectTapGestures { onMove((it.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)) }
+            }
+            .pointerInput(style) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        onMove((it.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                    },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                ) { change, _ ->
+                    onMove((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                }
+            },
+    )
+}
+
 private val SMART_WINDOWS = listOf("Всегда", "Ночью", "Свои часы")
+
+@Composable
+private fun ProtocolSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
+    var pairing by rememberSaveable { mutableStateOf(false) }
+    val lan = s.protocols.firstOrNull { it.id == "lan" }
+    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
+        TopBar("Протоколы", back)
+        Section("Воспроизведение на устройствах", "Где искать плееры, на которые можно передать музыку.") {
+            s.protocols.forEach { protocol ->
+                key(protocol.id) {
+                    val title = if (protocol.id == "lan") "Локальная сеть" else protocol.title
+                    val hint = when {
+                        protocol.enabled -> protocol.status.replaceFirstChar { it.uppercase() }
+                        protocol.id == "lan" -> "Общий плеер между устройствами YaMusicRS"
+                        else -> "Устройства аккаунта Яндекс Музыки"
+                    }
+                    Toggle(title, hint, protocol.enabled) { app.core.setProtocol(protocol.id, it) }
+                }
+            }
+            if (lan?.enabled == true) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SubmenuRow("Устройства", "Сопряжение по отпечатку") { pairing = true }
+            }
+        }
+    }
+    if (pairing && lan?.enabled == true) {
+        LanPairingSheet(app, s) { pairing = false }
+    }
+}
+
+@Composable
+private fun LanPairingSheet(app: YaApp, s: SettingsData, close: () -> Unit) {
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    ModalBottomSheet(
+        onDismissRequest = close,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.extraLarge,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Устройства", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(horizontal = 8.dp))
+            val fingerprint = s.lanFingerprint
+            if (fingerprint != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Text("Отпечаток этого устройства", style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(fingerprint, style = MaterialTheme.typography.titleMedium,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                    }
+                }
+            }
+            if (s.lanDevices.isEmpty()) {
+                Text(
+                    "Открой этот экран на другом устройстве в той же сети.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(8.dp),
+                )
+            }
+            s.lanDevices.forEach { device ->
+                key(device.id) {
+                    val status = when {
+                        device.paired -> "Подключено"
+                        !device.online -> "Вне сети"
+                        device.trusted -> "Ждёт подтверждения"
+                        else -> null
+                    }
+                    DeviceRow(Ic.Cast, device.name, status, selected = false, enabled = device.online || device.trusted) {
+                        selectedId = device.id
+                    }
+                }
+            }
+        }
+    }
+    s.lanDevices.firstOrNull { it.id == selectedId }?.let { device ->
+        AlertDialog(
+            onDismissRequest = { selectedId = null },
+            title = { Text(device.name.ifBlank { "Устройство" }) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (device.trusted) "Разорвать сопряжение?" else "Сверь этот отпечаток на другом устройстве.")
+                    Text(device.fingerprint, style = MaterialTheme.typography.titleMedium,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                }
+            },
+            confirmButton = {
+                FilledTonalButton(
+                    onClick = {
+                        app.core.setLanTrust(device.id, !device.trusted)
+                        selectedId = null
+                    },
+                    enabled = device.online || device.trusted,
+                ) { Text(if (device.trusted) "Забыть" else "Сопрячь") }
+            },
+            dismissButton = { TextButton(onClick = { selectedId = null }) { Text("Отмена") } },
+        )
+    }
+}
+
+@Composable
+private fun SpectrumSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
+    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
+        TopBar("Визуализация", back)
+        Section("Фон плеера", "Что показывать за обложкой на экране трека.") {
+            Group(null, when (s.visualizer) {
+                "spectrum" -> "Столбики показывают частоты музыки: басы слева, верхние частоты справа."
+                "both" -> "Столбики спектра поверх мягких пятен цвета обложки."
+                else -> "Мягкие пятна цвета обложки."
+            }) {
+                val kinds = listOf("blob", "spectrum", "both")
+                Segments(
+                    listOf("Блоб", "Спектр", "Оба"),
+                    kinds.indexOf(s.visualizer).coerceAtLeast(0),
+                    { app.core.setVisualizer(kinds[it]) },
+                    Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        Section("Спектр", "Как столбики визуализации реагируют на музыку.") {
+            var bars by remember(s.spectrumBars) { mutableFloatStateOf(s.spectrumBars.toFloat()) }
+            Group("Столбики · ${bars.roundToInt()}", "Больше столбиков — уже частотные полосы и больше деталей.") {
+                Slider(
+                    bars,
+                    { bars = it },
+                    valueRange = 8f..32f,
+                    steps = 23,
+                    onValueChangeFinished = { app.core.setSpectrumBars(bars.roundToInt().toUByte()) },
+                )
+            }
+            var smoothing by remember(s.spectrumSmoothing) { mutableFloatStateOf(s.spectrumSmoothing.toFloat()) }
+            Group("Сглаживание · ${smoothing.roundToInt()}%", "Меньше — резче видны удары. Больше — столбики спадают плавнее.") {
+                Slider(
+                    smoothing,
+                    { smoothing = it },
+                    valueRange = 0f..90f,
+                    steps = 17,
+                    onValueChangeFinished = { app.core.setSpectrumSmoothing(smoothing.roundToInt().toUByte()) },
+                )
+            }
+            Group(null, null) {
+                Toggle("Авточувствительность", "Подстраивает высоту столбиков под громкость трека. Тихие записи выглядят живее.", s.spectrumAutosens) {
+                    app.core.setSpectrumAutosens(it)
+                }
+            }
+        }
+    }
+}
 
 /** Офлайн-режим и докачка для офлайн-волны: подменю настроек. «Назад» — сверху и жестом. */
 @Composable
@@ -2224,7 +2514,7 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
             )
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 120.dp)) {
-            Section("Скачанное") { Group(
+            Section("Скачанное", "Сколько места занимают треки и что можно удалить с телефона.") { Group(
                 null,
                 "${tracksWord(s.libraryTracks.toInt())}, ${"%.1f".format(s.libraryGb)} ГБ; из них подобрано для офлайн-волны ${"%.1f".format(s.smartUsedGb)} ГБ",
             ) {
@@ -2233,8 +2523,8 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
                     OutlinedButton(onClick = { confirm = false }, Modifier.fillMaxWidth(), enabled = s.libraryTracks > 0u) { Text("Удалить всё") }
                 }
             } }
-            Section("Модель офлайн-волны") { Group(
-                null,
+            Section(
+                "Модель офлайн-волны",
                 "По ней офлайн-волна выбирает треки из скачанного. Перекачайте, если волна без сети ведёт себя странно",
             ) {
                 FilledTonalButton(
@@ -2242,8 +2532,8 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
                     Modifier.fillMaxWidth(),
                     enabled = !s.offlineMode && s.libraryTracks >= 3u,
                 ) { Text("Перекачать модель") }
-            } }
-            Section("Что сохранять") {
+            }
+            Section("Что сохранять", "Какие треки оставлять для прослушивания без сети и сколько места отдать кешу.") {
                 Group(null, null) {
                     Toggle(
                         "Сохранять всё сыгранное",
@@ -2265,7 +2555,7 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
                     }
                 }
             }
-            Section("Режим") { Group(null, null) {
+            Section("Режим", "Можно ограничить воспроизведение музыкой, уже скачанной на телефон.") { Group(null, null) {
                 Toggle(
                     "Офлайн-режим",
                     if (s.offlineMode) "Включён — играет только скачанное: Коллекция, плейлисты и офлайн-волна"
@@ -2273,7 +2563,7 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
                     s.offlineMode,
                 ) { app.core.setOfflineMode(it) }
             } }
-            Section("Докачка для офлайн-волны") { Group(null, null) {
+            Section("Докачка для офлайн-волны", "Заполняйте офлайн-волну рекомендациями, пока интернет доступен.") { Group(null, null) {
                 Toggle(
                     "Докачивать для офлайн-волны",
                     if (s.smartDownload) "Яндекс подбирает треки для офлайн-волны, они тихо скачиваются. " +
@@ -2283,7 +2573,7 @@ private fun OfflineSettings(app: YaApp, s: SettingsData, back: () -> Unit) {
                 ) { app.core.setSmartDownload(it) }
             }
             androidx.compose.animation.AnimatedVisibility(s.smartDownload) {
-                Column(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+                SettingsItems {
                     Group("Качество докачки", qualityHint(s.smartQuality, "Авто — как решит Яндекс по скорости сети") + ". Отдельно от качества стрима") {
                         Segments(QUALITIES.map { it.second }, QUALITIES.indexOfFirst { it.first == s.smartQuality }.coerceAtLeast(0), {
                             app.core.setSmartQuality(QUALITIES[it].first)
@@ -2357,7 +2647,13 @@ private fun HourSlider(label: String, hour: Int, set: (Int) -> Unit) {
 /** Пункт, открывающий подменю: заголовок, что там сейчас, стрелка. */
 @Composable
 private fun SubmenuRow(title: String, hint: String, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(onClick = open), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = open)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -2369,19 +2665,66 @@ private fun SubmenuRow(title: String, hint: String, open: () -> Unit) {
 
 /** Раздел настроек: подпись и один скруглённый контейнер, внутри пункты через равные промежутки. */
 @Composable
-private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun Section(title: String, description: String, content: @Composable () -> Unit) {
     Text(
         title,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 32.dp, end = 24.dp, top = 20.dp, bottom = 8.dp),
+        modifier = Modifier.padding(start = 32.dp, end = 24.dp, top = 20.dp, bottom = 3.dp),
+    )
+    Text(
+        description,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 32.dp, end = 32.dp, bottom = 8.dp),
     )
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
-        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(22.dp), content = content)
+        SettingsItems(Modifier.fillMaxWidth().padding(20.dp), content)
+    }
+}
+
+@Composable
+private fun SettingsItems(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val style = LocalSettingsDivider.current
+    val color = MaterialTheme.colorScheme.outlineVariant
+    SubcomposeLayout(modifier) { constraints ->
+        val itemConstraints = constraints.copy(minHeight = 0)
+        val items = subcompose("items", content)
+            .map { it.measure(itemConstraints) }
+            .filter { it.height > 0 }
+        val width = constraints.constrainWidth(items.maxOfOrNull { it.width } ?: 0)
+        val gap = 22.dp.roundToPx()
+        val gapCount = (items.size - 1).coerceAtLeast(0)
+        val dividers = if (style == SettingsDivider.Space) emptyList() else List(gapCount) { index ->
+            subcompose(index) {
+                Canvas(Modifier) {
+                    val y = size.height / 2
+                    if (style == SettingsDivider.Line) {
+                        drawLine(color, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
+                    } else {
+                        val step = 6.dp.toPx()
+                        var x = step / 2
+                        while (x <= size.width - step / 2) {
+                            drawCircle(color, 1.dp.toPx(), Offset(x, y))
+                            x += step
+                        }
+                    }
+                }
+            }.single().measure(Constraints.fixed(width, gap))
+        }
+        layout(width, constraints.constrainHeight(items.sumOf { it.height } + gapCount * gap)) {
+            var y = 0
+            items.forEachIndexed { index, item ->
+                item.placeRelative(0, y)
+                y += item.height
+                dividers.getOrNull(index)?.placeRelative(0, y)
+                y += gap
+            }
+        }
     }
 }
 
@@ -2715,14 +3058,14 @@ fun QueueSheet(app: YaApp, nav: Nav, queuePos: Int?) {
                 TrackRow(
                     app, t, current = queuePos == i && now.id == t.id, playing = now.playing,
                     dim = queuePos?.let { i < it } == true,
-                    onLongClick = { nav.menu = MenuTarget(t, Source.Queue, i) },
+                    onLongClick = if (st?.lanOutput == null) ({ nav.menu = MenuTarget(t, Source.Queue, i) }) else null,
                 ) { app.core.playFrom(Source.Queue, i.toUInt()) }
             }
         }
     }
 }
 
-// ── Ynison: устройства и пульт ──────────────────────────────────────────────
+// ── Устройства и пульт ──────────────────────────────────────────────────────
 
 private fun deviceIcon(kind: String) = when (kind) {
     "ANDROID", "IOS" -> Ic.Phone
@@ -2731,64 +3074,96 @@ private fun deviceIcon(kind: String) = when (kind) {
     else -> Ic.Cast
 }
 
-/** «Слушать на…»: где играет музыка, тап — перевести туда. */
+/** Выбор устройства для общей сессии. */
 @Composable
-fun DevicesSheet(app: YaApp, nav: Nav, s: uniffi.yamusic_android.PlayerState) {
+fun DevicesSheet(app: YaApp, nav: Nav, s: uniffi.yamusic_android.PlayerState, openProtocols: () -> Unit) {
     if (!nav.devices) return
     val st by app.settings.collectAsStateWithLifecycle()
-    val here = s.remote == null && s.devices.none { it.active }
+    val paired = st?.lanDevices.orEmpty().filter { it.paired }
+    val lanOutput = s.lanOutput
+    val ynisonDevices = if (lanOutput == null) s.devices.filter { it.canPlay } else emptyList()
+    val here = lanOutput == null && s.remote == null && ynisonDevices.none { it.active }
+    val close = { nav.devices = false }
     ModalBottomSheet(
-        onDismissRequest = { nav.devices = false },
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+        onDismissRequest = close,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.extraLarge,
     ) {
-        Column(Modifier.padding(bottom = 24.dp)) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
-                "Слушать на",
+                "Слушать на…",
                 style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Black,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 12.dp),
             )
-            DeviceRow(Ic.Phone, "Этот телефон", if (here) "Сейчас здесь" else null, here, here && !s.paused) {
-                app.core.transfer("")
-                nav.devices = false
+            DeviceRow(Ic.Phone, "Этот телефон", if (here) "Выбрано" else null, here) {
+                if (lanOutput != null) app.core.selectLanOutput(null)
+                else if (!here) app.core.transfer("")
+                close()
             }
-            s.devices.filter { it.canPlay }.forEach { d ->
-                DeviceRow(deviceIcon(d.kind), d.title.ifBlank { "Устройство без имени" }, if (d.active) "Сейчас здесь" else null, d.active,
-                    d.active && s.remote?.paused == false) {
-                    app.core.transfer(d.id)
-                    nav.devices = false
+            paired.forEach { device ->
+                key(device.id) {
+                    val active = lanOutput?.id == device.id
+                    DeviceRow(Ic.Cast, device.name, if (active) "Выбрано" else null, active) {
+                        if (!active) app.core.selectLanOutput(device.id)
+                        close()
+                    }
                 }
             }
-            val settings = st
-            if (settings != null && (!settings.ynison || s.devices.isEmpty())) {
-                Text(
-                    if (!settings.ynison) "Включите «Слушать на других устройствах» в настройках"
-                    else settings.ynisonStatus.replaceFirstChar { it.uppercase() },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
-                )
+            ynisonDevices.forEach { device ->
+                key(device.id) {
+                    DeviceRow(deviceIcon(device.kind), device.title, if (device.active) "Выбрано" else "Ynison", device.active) {
+                        if (!device.active) app.core.transfer(device.id)
+                        close()
+                    }
+                }
+            }
+            if (paired.isEmpty() && ynisonDevices.isEmpty()) {
+                TextButton(onClick = {
+                    close()
+                    openProtocols()
+                }, modifier = Modifier.align(Alignment.End)) {
+                    Text("Подключить устройство")
+                }
             }
         }
     }
 }
 
 @Composable
-private fun DeviceRow(icon: ImageVector, title: String, sub: String?, active: Boolean, playing: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(20.dp))
-            .background(if (active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else Color.Transparent)
-            .clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun DeviceRow(
+    icon: ImageVector,
+    title: String,
+    sub: String?,
+    selected: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val shape = MaterialTheme.shapes.large
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().semantics { this.selected = selected },
+        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+        shape = shape,
     ) {
-        Icon(icon, null, tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(26.dp))
-        Spacer(Modifier.width(18.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
-            sub?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+        Row(
+            Modifier.heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(24.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title.ifBlank { "Устройство без имени" }, style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                sub?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+            if (selected) Icon(Ic.Check, null, Modifier.size(20.dp))
         }
-        if (active) EqBars(playing, MaterialTheme.colorScheme.primary)
     }
 }
 

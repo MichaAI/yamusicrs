@@ -37,11 +37,13 @@ ctr.workspace = true
 hex.workspace = true
 
 symphonia.workspace = true
+cavacore-rs = { git = "https://github.com/dekuraan/bava", rev = "949bc6732e37b21f0d865ca0b8bb8536705f34c3" }
 pipewire = { workspace = true, optional = true }
 rtrb.workspace = true
 lofty.workspace = true
 
 tokio-tungstenite.workspace = true
+libp2p = { version = "0.57.1", default-features = false, features = ["cbor", "ed25519", "macros", "mdns", "noise", "request-response", "tcp", "tokio", "yamux"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 webpki-root-certs = "1"

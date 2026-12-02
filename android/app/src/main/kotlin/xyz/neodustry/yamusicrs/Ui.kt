@@ -130,6 +130,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -481,35 +482,51 @@ private fun Main(app: YaApp, pal: Pal, s: PlayerState) {
     val nav = remember { Nav(app) }
     // Со вкладки, кроме первой, «назад» ведёт на «Волну», а не закрывает приложение.
     val libPager = rememberPagerState { 4 }
-    var settingsSub by rememberSaveable { mutableStateOf(false) }
-    val settingsPull = remember { Animatable(0f) }
+    var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.Main) }
+    var settingsBackGesture by remember { mutableStateOf<Any?>(null) }
+    val settingsState = remember { SeekableTransitionState(settingsPage) }
+    val settingsTransition = rememberTransition(settingsState, label = "settingsPage")
+    LaunchedEffect(settingsPage, settingsBackGesture != null) {
+        if (settingsBackGesture == null &&
+            (settingsState.currentState != settingsPage || settingsState.targetState != settingsPage)
+        ) {
+            settingsState.animateTo(settingsPage)
+        }
+    }
     nav.tabNow = { pager.currentPage }
     // «Назад» поднимается на шаг: подменю настроек → раздел коллекции «Мне нравится» → «Волна».
     // Предиктивно: страница уезжает за пальцем (до трети), отпустили — доезжаем, передумали — назад.
     WindowBackHandler(enabled = !nav.stage && nav.stack.isEmpty() && pager.currentPage != 0) { progress ->
         val tab = Tab.entries[pager.currentPage]
-        val inSub = tab == Tab.Settings && settingsSub
+        if (tab == Tab.Settings && settingsPage != SettingsPage.Main) {
+            val gesture = Any()
+            settingsBackGesture = gesture
+            try {
+                // Жест может начаться, пока подменю ещё открывается.
+                if (settingsState.currentState == SettingsPage.Main) settingsState.snapTo(settingsPage)
+                progress.collect { settingsState.seekTo(it.progress, SettingsPage.Main) }
+                if (settingsBackGesture === gesture) settingsPage = SettingsPage.Main
+            } finally {
+                // После жеста переход доезжает до выбранного экрана, даже если обработчик отменён.
+                if (settingsBackGesture === gesture) settingsBackGesture = null
+            }
+            return@WindowBackHandler
+        }
         val inSection = tab == Tab.Library && libPager.currentPage != 0
         val target = if (inSection) libPager else pager
         try {
-            if (inSub) {
-                progress.collect { settingsPull.snapTo(it.progress) }
-                settingsSub = false
-                settingsPull.animateTo(0f, spring(stiffness = 300f))
-            } else {
-                val width = (target.layoutInfo.pageSize + target.layoutInfo.pageSpacing).toFloat()
-                target.scroll {
-                    var shown = 0f
-                    progress.collect {
-                        val want = it.progress * width * 0.33f
-                        scrollBy(-(want - shown))
-                        shown = want
-                    }
+            val width = (target.layoutInfo.pageSize + target.layoutInfo.pageSpacing).toFloat()
+            target.scroll {
+                var shown = 0f
+                progress.collect {
+                    val want = it.progress * width * 0.33f
+                    scrollBy(-(want - shown))
+                    shown = want
                 }
-                target.animateScrollToPage(0)
             }
+            target.animateScrollToPage(0)
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
-            if (inSub) settingsPull.animateTo(0f, spring(dampingRatio = 0.8f)) else target.animateScrollToPage(target.settledPage)
+            target.animateScrollToPage(target.settledPage)
             throw e
         }
     }
@@ -579,7 +596,7 @@ private fun Main(app: YaApp, pal: Pal, s: PlayerState) {
                         Tab.Library -> LibraryTab(app, nav, s.likesLoading, libPager)
                         Tab.Search -> SearchTab(app, nav)
                         Tab.Releases -> ReleasesTab(app, nav)
-                        Tab.Settings -> SettingsTab(app, settingsSub, { settingsSub = it }, { settingsPull.value })
+                        Tab.Settings -> SettingsTab(app, settingsTransition) { settingsPage = it }
                     }
                     }
                 }
@@ -596,8 +613,8 @@ private fun Main(app: YaApp, pal: Pal, s: PlayerState) {
                 stageTr.AnimatedVisibility(
                     { !it && hasTrack && remote == null },
                     Modifier.align(Alignment.BottomCenter),
-                    enter = fadeIn(),
-                    exit = fadeOut(),
+                    enter = slideInVertically { it / 2 } + fadeIn(),
+                    exit = slideOutVertically { it / 2 } + fadeOut(),
                 ) {
                     MiniPlayer(app, s, clock, this@SharedTransitionLayout, this, waveHoles) { nav.stage = true }
                 }
@@ -627,13 +644,21 @@ private fun Main(app: YaApp, pal: Pal, s: PlayerState) {
                 }
             }
         }
-        stageTr.AnimatedVisibility({ it && hasTrack }, enter = fadeIn(), exit = fadeOut(tween(easing = LateFade))) {
+        stageTr.AnimatedVisibility(
+            { it && hasTrack },
+            enter = slideInVertically { it / 16 } + fadeIn(),
+            exit = slideOutVertically { it / 16 } + fadeOut(tween(easing = LateFade)),
+        ) {
             Stage(app, pal, s, clock, this@SharedTransitionLayout, this, stageHoles) { nav.stage = false }
         }
     }
     if (warmStage && !nav.stage) StageWarmup(app, pal, s, clock)
     QueueSheet(app, nav, s.queuePos?.toInt())
-    DevicesSheet(app, nav, s)
+    DevicesSheet(app, nav, s) {
+        nav.stage = false
+        settingsPage = SettingsPage.Protocols
+        scope.launch { pager.animateScrollToPage(Tab.Settings.ordinal) }
+    }
     TrackMenu(app, nav)
     ExportSheet(app, nav)
     SaveAsHost(app)
@@ -652,12 +677,15 @@ private fun WaveTab(app: YaApp, pal: Pal, s: PlayerState, holes: BlobHoles) {
     // Играет что угодно (волна, «Мне нравится», плейлист) — главный экран показывает это потоком.
     val playing = s.track != null && !s.paused
     Box(Modifier.fillMaxSize()) {
-        Blob(pal.blob, playing, Modifier.fillMaxSize(), holes = holes)
+        Blob(pal.blob, playing, Modifier.fillMaxSize(), holes = holes, showBars = false)
         Box(
             Modifier.fillMaxSize().background(
                 Brush.verticalGradient(0.55f to Color.Transparent, 1f to MaterialTheme.colorScheme.background),
             ),
         )
+        if (Viz.showsSpectrum) {
+            SpectrumBackdrop(pal.blob, Modifier.fillMaxSize(), backdrop = false)
+        }
         Column(Modifier.fillMaxSize().statusBarsPadding().padding(top = 24.dp, bottom = 120.dp)) {
             val now = s.track
             if (now != null && !s.waveLoading) {
@@ -972,8 +1000,8 @@ private fun BoxScope.WaveArt(app: YaApp, w: WaveShown, side: Dp, small: Dp, full
 private fun skipBounds(app: YaApp, s: PlayerState): Pair<androidx.compose.runtime.State<Boolean>, androidx.compose.runtime.State<Boolean>> {
     val st by app.settings.collectAsStateWithLifecycle()
     val pos = s.queuePos?.toInt()
-    val next = s.wave || pos == null || pos + 1 < s.queueLen.toInt() || st?.waveAfterList == true
-    val prev = pos == null || pos > 0
+    val next = s.lanOutput?.hasNext ?: (s.wave || pos == null || pos + 1 < s.queueLen.toInt() || st?.waveAfterList == true)
+    val prev = s.lanOutput?.hasPrevious ?: (pos == null || pos > 0)
     return rememberUpdatedState(next) to rememberUpdatedState(prev)
 }
 
@@ -1461,6 +1489,12 @@ private fun Stage(
         if (pager.currentPage == pos && pager.currentPageOffsetFraction == 0f) return@LaunchedEffect
         if (kotlin.math.abs(pager.currentPage - pos) > 3) pager.scrollToPage(pos) else pager.animateScrollToPage(pos)
     }
+    val showSpectrum = !lyricsOn && Viz.showsSpectrum
+    val coverBottom = remember { mutableFloatStateOf(Float.NaN) }
+    val seekTop = remember { mutableFloatStateOf(Float.NaN) }
+    val seekBounds = Modifier.onGloballyPositioned {
+        seekTop.floatValue = it.localToRoot(Offset.Zero).y
+    }
     val scrim by animateFloatAsState(if (lyricsOn) 0.62f else 0f, tween(400), label = "scrim")
     // Чем дальше утянули, тем сильнее скругление и меньше масштаб — видно, что сворачивается.
     // («Назад» сворачивает сцену в мини-плеер за пальцем — это переход в Main.)
@@ -1596,7 +1630,7 @@ private fun Stage(
                     }
                 },
         ) {
-            Blob(pal.blob, !s.paused, Modifier.fillMaxSize(), holes = holes)
+            Blob(pal.blob, !s.paused, Modifier.fillMaxSize(), holes = holes, showBars = false)
             // Под текстом песни блоб приглушается, иначе строки теряются на ярких пятнах.
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = scrim)))
             Box(
@@ -1608,12 +1642,19 @@ private fun Stage(
                     ),
                 ),
             )
+            if (showSpectrum) {
+                SpectrumBackdrop(pal.blob, Modifier.fillMaxSize(), backdrop = false, peakRange = {
+                    val top = coverBottom.floatValue
+                    val bottom = seekTop.floatValue
+                    if (top.isFinite() && bottom.isFinite()) top..bottom else null
+                })
+            }
             Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 24.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ShapeIconButton(Ic.Down, "Свернуть", close, size = 48.dp)
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            s.queueTitle.ifEmpty { "Сейчас играет" },
+                            s.lanOutput?.let { "Играет на «${it.name}»" } ?: s.queueTitle.ifEmpty { "Сейчас играет" },
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1629,7 +1670,15 @@ private fun Stage(
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val wide = maxWidth > maxHeight * 1.2f
                     val art: @Composable (Modifier) -> Unit = { m ->
-                        BoxWithConstraints(m, contentAlignment = Alignment.Center) {
+                        val coverBounds = Modifier.onGloballyPositioned { coords ->
+                            val side = stageCoverSide(
+                                with(density) { coords.size.width.toDp() },
+                                with(density) { coords.size.height.toDp() },
+                            )
+                            val bottom = (coords.size.height + with(density) { side.toPx() }) / 2f
+                            coverBottom.floatValue = coords.localToRoot(Offset(0f, bottom)).y
+                        }
+                        BoxWithConstraints(m.then(coverBounds), contentAlignment = Alignment.Center) {
                             if (lyricsOn && lyrics != null) {
                                 LyricsView(app, lyrics, clock)
                             } else {
@@ -1641,14 +1690,14 @@ private fun Stage(
                         Row(Modifier.fillMaxSize().padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
                             art(Modifier.weight(1f).fillMaxHeight())
                             Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.Bottom) {
-                                StageInfo(app, s, t, clock, showLyrics, lyrics != null) { showLyrics = !showLyrics }
+                                StageInfo(app, s, t, clock, showLyrics, lyrics != null, seekBounds) { showLyrics = !showLyrics }
                             }
                         }
                     } else {
                         // Кнопки — в зоне большого пальца: под ними остаётся заметный запас.
                         Column(Modifier.fillMaxSize()) {
                             art(Modifier.weight(1f).fillMaxWidth().padding(vertical = 16.dp))
-                            StageInfo(app, s, t, clock, showLyrics, lyrics != null) { showLyrics = !showLyrics }
+                            StageInfo(app, s, t, clock, showLyrics, lyrics != null, seekBounds) { showLyrics = !showLyrics }
                             Spacer(Modifier.height(24.dp))
                         }
                     }
@@ -1728,7 +1777,7 @@ private fun CoverCarousel(
     holes: BlobHoles,
 ) {
     // Обложка почти во всю ширину; соседние всё равно выглядывают.
-    val side = minOf(width * 0.88f, height, 600.dp)
+    val side = stageCoverSide(width, height)
     // Сцена не перелетает из мини-плеера и обратно — обложка на месте и непрозрачна.
     val still = !visibility.transition.isRunning
     if (!carousel || pos == null) {
@@ -1767,6 +1816,8 @@ private fun CoverCarousel(
         }
     }
 }
+
+private fun stageCoverSide(width: Dp, height: Dp): Dp = minOf(width * 0.88f, height, 600.dp)
 
 /** Обложка сцены: свайп вбок — соседний трек (улетает и возвращается уже новой). */
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -1829,6 +1880,7 @@ private fun ColumnScope.StageInfo(
     clock: PlayClock,
     showLyrics: Boolean,
     hasLyrics: Boolean,
+    seekModifier: Modifier,
     toggleLyrics: () -> Unit,
 ) {
     // Длинное название бежит строкой, как marquee в TUI. Версия («Remix», «feat. …») — рядом, тише и мельче.
@@ -1868,14 +1920,20 @@ private fun ColumnScope.StageInfo(
         Text(t.artists, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
-    // Строка альбома есть всегда (у сингла — пустая): иначе при смене трека всё над ней — обложка,
-    // название — прыгает на высоту строки.
-    val album = t.album.takeIf { it.isNotEmpty() && it != t.title }
-    Text(album ?: " ", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    // Резервируем строку альбома, чтобы обложка не прыгала при смене трека.
+    val album = t.album.takeIf { it.isNotEmpty() }
+    Text(album ?: " ",
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1, overflow = TextOverflow.Ellipsis,
         modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = album != null && t.albumId != null) { nav.album(t.albumId, t.album) })
     Spacer(Modifier.height(12.dp))
-    WavySeek(clock, t.durationMs.toLong(), !s.paused && !s.loading, { app.core.seek(it.toULong()) })
+    TrackSeek(
+        clock, t.durationMs.toLong(), !s.paused && !s.loading,
+        canSeek = !s.loading && (s.playbackToken != null || s.lanOutput != null),
+        style = app.trackProgressStyle(),
+        onSeek = { app.core.seekCurrent(t.id, s.playbackToken, s.lanOutput?.id, it.toULong()) },
+        modifier = seekModifier,
+    )
     Spacer(Modifier.height(8.dp))
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         ShapeIconButton(Ic.Dislike, "Не рекомендовать", { app.core.dislike() }, size = 52.dp, container = Color.Transparent,
@@ -1919,7 +1977,7 @@ private fun ColumnScope.StageInfo(
             }
         }
         ShapeIconButton(Ic.Cast, "Слушать на", { nav.devices = true }, size = 48.dp, container = idle)
-        ShapeIconButton(Ic.More, "Ещё", {
+        if (s.lanOutput == null) ShapeIconButton(Ic.More, "Ещё", {
             val i = s.queuePos?.toInt()
             if (i != null) nav.menu = MenuTarget(t, uniffi.yamusic_android.Source.Queue, i)
         }, size = 48.dp, container = idle)
@@ -2036,7 +2094,7 @@ private fun LyricsView(app: YaApp, l: LyricsData, clock: PlayClock) {
     }
     val dim = ink.copy(alpha = 0.55f)
     val texts = remember(l, dim) { l.lines.map { lyricLine(it.text, dim) } }
-    val cur by remember(l) { derivedStateOf { l.lines.indexOfLast { it.timeMs.toLong() <= clock.pos() + 250 } } }
+    val cur by remember(l, clock) { derivedStateOf { l.lines.indexOfLast { it.timeMs.toLong() <= clock.pos() + 250 } } }
     val list = rememberLazyListState()
     LaunchedEffect(cur) { if (cur >= 0) list.animateScrollToItem(cur) }
     BoxWithConstraints(Modifier.fillMaxSize()) {

@@ -270,13 +270,20 @@ private class BlobHoleNode(
  * крупнее — без потери чёткости.
  */
 @Composable
-fun Blob(colors: List<Color>, playing: Boolean, modifier: Modifier = Modifier, zoom: Float = 1.25f, holes: BlobHoles? = null) {
+fun Blob(
+    colors: List<Color>,
+    playing: Boolean,
+    modifier: Modifier = Modifier,
+    zoom: Float = 1.25f,
+    holes: BlobHoles? = null,
+    showBars: Boolean = true,
+) {
     when (Viz.kind) {
-        "spectrum" -> SpectrumBackdrop(colors, playing, modifier)
+        "spectrum" -> SpectrumBackdrop(colors, modifier, showBars = showBars)
         // Оба сразу: блоб — фон, столбики поверх без собственной подложки.
         "both" -> androidx.compose.foundation.layout.Box(modifier) {
             BlobOnly(colors, playing, Modifier.fillMaxSize(), zoom, holes)
-            SpectrumBackdrop(colors, playing, Modifier.fillMaxSize(), backdrop = false)
+            if (showBars) SpectrumBackdrop(colors, Modifier.fillMaxSize(), backdrop = false)
         }
         else -> BlobOnly(colors, playing, modifier, zoom, holes)
     }
@@ -452,7 +459,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawLiveCells(
 
 /**
  * Прогрев шейдеров: GPU-программы компилируются при первой отрисовке, а это десятки миллисекунд
- * одним кадром. Рисуем оба AGSL-шейдера (блоб и волну перемотки) в 2 dp-квадрате один раз за запуск.
+ * одним кадром. Рисуем оба AGSL-шейдера (блоб и дорожку перемотки) в 2 dp-квадрате один раз за запуск.
  */
 @Composable
 fun ShaderWarmup() {
@@ -471,16 +478,16 @@ private fun WarmShaders() {
             for (k in 0 until 4) s.setFloatUniform("k$k", 1f, 1f, 1f)
         }
     }
-    val wave = remember {
-        RuntimeShader(WAVE_AGSL).also { s ->
+    val progress = remember {
+        RuntimeShader(TRACK_PROGRESS_AGSL).also { s ->
             s.setFloatUniform("size", 2f, 2f); s.setFloatUniform("amp", 0f); s.setFloatUniform("wavelength", 36f)
-            s.setFloatUniform("phase", 0f); s.setFloatUniform("thick", 2f)
+            s.setFloatUniform("turn", 0f); s.setFloatUniform("pattern", 0f); s.setFloatUniform("thick", 2f)
             s.setFloatUniform("c0", 1f, 1f, 1f, 1f); s.setFloatUniform("c1", 1f, 1f, 1f, 1f)
         }
     }
     Canvas(Modifier.size(2.dp)) {
         drawRect(ShaderBrush(blob), size = size)
-        drawRect(ShaderBrush(wave), size = size)
+        drawRect(ShaderBrush(progress), size = size)
     }
 }
 

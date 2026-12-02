@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::term::{Overlay, Run};
 use super::theme::{Palette, Rgb, shimmer};
-use crate::api::Track;
+use crate::api::{Album, Artist, Track};
 use crate::app::{
     App, ArtistRow, Loadable, LoginState, QueueKind, Screen, SearchItem, Tab, View, artist_rows, quality_label,
 };
@@ -51,7 +51,7 @@ pub fn draw(f: &mut Frame, app: &mut App, ctx: &Ctx) {
     // Блоб живёт только на экране волны; под справкой и полноэкранным текстом его не видно.
     let on_wave = matches!(app.page().view, View::Wave) && !app.lyrics_mode && app.engine.wave.items.ready().is_some();
     let blob_visible =
-        matches!(app.engine.screen, Screen::Main) && !app.show_help && (app.stage_mode && app.engine.now.is_some() || on_wave);
+        matches!(app.engine.screen, Screen::Main) && !app.show_help && (app.stage_visible() || on_wave);
     if !blob_visible {
         app.images.hide_blob();
     }
@@ -404,7 +404,7 @@ fn main_screen(f: &mut Frame, app: &mut App, ctx: &Ctx) {
 
     app.areas.cover = Rect::default();
     app.controls.clear();
-    if app.stage_mode && app.engine.now.is_some() {
+    if app.stage_visible() {
         draw_stage(f, body, app, ctx);
         draw_player(f, player, app, ctx);
         draw_footer(f, footer, app, ctx);
@@ -629,34 +629,70 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             let w = (text.width() as u16 + 8).max(54);
             (*title, w)
         }
-        crate::app::Popup::Devices { list, sel } => {
-            for (i, (_, title, kind, active)) in list.iter().enumerate() {
+        crate::app::Popup::Devices { list, sel, pairing } => {
+            if *pairing {
+                if let Some(code) = app.engine.lan_fingerprint() {
+                    lines.push(Line::styled(
+                        format!("  Отпечаток этого устройства  {code}"),
+                        ctx.accent(),
+                    ));
+                }
+                lines.push(Line::styled("  Сверьте отпечатки на обоих устройствах", ctx.dim()));
+            }
+            // Keep the selected peer visible when many devices share the network.
+            let available = usize::from(area.height.saturating_sub(9)).max(1);
+            let start = sel.saturating_sub(available - 1);
+            for (i, device) in list.iter().enumerate().skip(start).take(available) {
                 clickable.push((lines.len(), i));
                 let on = i == *sel;
-                let icon = match kind.as_str() {
+                let icon = match device.kind.as_str() {
                     "ANDROID" | "IOS" => "📱",
                     "SMART_SPEAKER" => "🔊",
                     "WEB" | "WEB_DESKTOP" => "💻",
+                    "LAN" => "⇄",
                     _ => "📺",
                 };
                 let mut row = vec![
                     Span::styled(if on { "  ▶ " } else { "    " }, ctx.accent()),
                     Span::raw(format!("{icon} ")),
-                    Span::styled(title.clone(), if on { ctx.accent().add_modifier(Modifier::BOLD) } else { ctx.fg() }),
+                    Span::styled(
+                        device.name.clone(),
+                        if on || device.active {
+                            ctx.accent().add_modifier(Modifier::BOLD)
+                        } else {
+                            ctx.fg()
+                        },
+                    ),
                 ];
-                if *active {
-                    row.push(Span::styled("  ⇄ сейчас здесь", ctx.accent()));
+                if let Some(detail) = &device.detail {
+                    row.push(Span::styled(format!("  · {detail}"), ctx.dim()));
                 }
                 lines.push(Line::from(row));
             }
-            if list.len() == 1 {
-                lines.push(Line::raw(""));
-                lines.push(Line::styled(format!("  Ynison: {}", app.engine.ynison_label()), ctx.dim()));
+            if list.is_empty() {
+                lines.push(Line::styled("  Устройства пока не обнаружены", ctx.dim()));
+                if !*pairing && app.engine.cfg.lan {
+                    lines.push(Line::styled(
+                        "  Настройки → Протоколы → Сопряжение устройств",
+                        ctx.dim(),
+                    ));
+                }
             }
             lines.push(Line::raw(""));
-            lines.push(Line::styled("  Enter — слушать там · Esc — закрыть", ctx.dim()));
-            let w = list.iter().map(|d| d.1.width() + 18).max().unwrap_or(0).max(44) as u16;
-            (" Слушать на ", w)
+            if *pairing {
+                lines.push(Line::styled("  Enter — подтвердить или забыть · Esc — закрыть", ctx.dim()));
+            } else {
+                lines.push(Line::styled("  Enter — слушать там · Esc — закрыть", ctx.dim()));
+            }
+            let w = lines.iter().map(Line::width).max().unwrap_or(0).min(100) as u16 + 4;
+            (
+                if *pairing {
+                    " Сопряжение устройств "
+                } else {
+                    " Слушать на "
+                },
+                w,
+            )
         }
         crate::app::Popup::Confirm { text, .. } => {
             lines.push(Line::styled(format!("  {text}"), ctx.fg()));
@@ -712,7 +748,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         right.push(Span::styled("⊘ офлайн  ", Style::new().fg(ctx.p.accent2.color()).add_modifier(Modifier::BOLD)));
     }
     // Ynison: играем здесь по выбору с другого устройства или музыка сейчас на другом.
-    if app.engine.yn_active {
+    if let Some((device, _)) = app.engine.lan_remote() {
+        right.push(Span::styled(format!("⇄ LAN · {device}  "), ctx.accent()));
+    } else if app.engine.lan_session_active() {
+        right.push(Span::styled("⇄ LAN · здесь  ", ctx.accent()));
+    } else if app.engine.yn_active {
         right.push(Span::styled("⇄ здесь  ", ctx.accent()));
     } else if let Some((dev, q, st)) = app.engine.yn_remote() {
         // Пульт: что играет там.
@@ -752,7 +792,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
 fn draw_footer(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx) {
     let hints: &[(&str, &str)] = if app.search_editing {
         &[("Enter", "искать"), ("Esc", "выйти из поля"), ("^U", "очистить")]
-    } else if app.stage_mode && app.engine.now.is_some() {
+    } else if app.stage_visible() {
         &[
             ("Space", "пауза"),
             ("n/p", "трек"),
@@ -779,7 +819,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx) {
                 ("Space", "пауза"),
                 ("?", "все клавиши"),
             ],
-            View::Settings | View::OfflineSettings => &[
+            View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => &[
                 ("↑↓", "выбор"),
                 ("←→", "значение"),
                 ("Enter", "изменить"),
@@ -837,10 +877,12 @@ fn draw_page(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         View::Likes => format!("Мне нравится · {}", app.engine.likes.ready().map_or(0, Vec::len)),
         View::Playlists => "Плейлисты".into(),
         View::Search => "Поиск".into(),
-        View::Queue => format!("Очередь · {}", app.engine.queue.title),
+        View::Queue => format!("Очередь · {}", app.engine.lan_active_device().map_or(app.engine.queue.title.as_str(), |(_, state)| state.queue_title.as_str())),
         View::Releases => "Новые релизы".into(),
         View::Settings => "Настройки".into(),
         View::OfflineSettings => "Офлайн и докачка".into(),
+        View::SpectrumSettings => "Визуализация".into(),
+        View::ProtocolSettings => "Протоколы".into(),
         View::Tracks {
             title, album: Some(a), ..
         } if app.engine.liked_albums.contains(a) => format!("\u{f004} {title}"),
@@ -950,17 +992,28 @@ fn draw_page(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             mixed_list(f, inner, app, &rows, ctx);
         }
         View::Releases => draw_releases(f, inner, app, ctx),
-        View::Settings | View::OfflineSettings => draw_settings(f, inner, app, ctx),
+        View::Settings | View::OfflineSettings | View::SpectrumSettings | View::ProtocolSettings => {
+            draw_settings(f, inner, app, ctx)
+        }
         View::Search => draw_search(f, inner, app, ctx),
         View::Queue => {
-            let tracks = app.engine.queue.items.clone();
-            if tracks.is_empty() {
-                let p = Paragraph::new("Очередь пуста — включи волну (w) или выбери что-нибудь в коллекции")
-                    .style(ctx.dim())
-                    .alignment(Alignment::Center);
-                f.render_widget(p, centered(inner, inner.width, 1));
+            if let Some((_, state)) = app.engine.lan_active_device() {
+                let current = state.queue_index.and_then(|index| index.checked_sub(state.queue_start));
+                let rows: Vec<_> = state.queue.iter().enumerate().map(|(i, track)| {
+                    let title = if Some(i) == current { format!("▶ {}", track.title) } else { track.title.clone() };
+                    RowKind::Other(title, track.artists.clone())
+                }).collect();
+                mixed_list(f, inner, app, &rows, ctx);
             } else {
-                track_list(f, inner, app, &tracks, ctx);
+                let tracks = app.engine.queue.items.clone();
+                if tracks.is_empty() {
+                    let p = Paragraph::new("Очередь пуста — включи волну (w) или выбери что-нибудь в коллекции")
+                        .style(ctx.dim())
+                        .alignment(Alignment::Center);
+                    f.render_widget(p, centered(inner, inner.width, 1));
+                } else {
+                    track_list(f, inner, app, &tracks, ctx);
+                }
             }
         }
         View::Tracks {
@@ -2249,9 +2302,8 @@ fn draw_aura(
     app.blob_energy += (energy - app.blob_energy) * (ctx.dt * 2.0).min(1.0);
     let energy = app.blob_energy;
     let spectrum = app.engine.cfg.visualizer != "blob";
-    app.engine.player.set_spectrum(spectrum);
     let band = if spectrum { band } else { None };
-    let levels = band.map(|_| spectrum_levels(app, ctx));
+    let levels = band.map(|_| app.engine.player.spectrum());
     // Пиксели кадра в пропорциях области: ~256 по ширине.
     // Со спектром столбики должны быть чёткими: кадр в разрешении экрана (на GPU это почти даром).
     let pw = match (band.is_some(), app.gfx.backend()) {
@@ -2278,7 +2330,7 @@ fn draw_aura(
                 (b.right().saturating_sub(rect.x)) as f32 / rect.width.max(1) as f32,
                 (b.bottom().saturating_sub(rect.y)) as f32 / rect.height.max(1) as f32,
             ],
-            levels,
+            frame: levels,
         }),
     };
     // Kitty рисует блоб поверх фона ячеек, так что под справкой он просвечивал бы сквозь неё.
@@ -2306,36 +2358,14 @@ fn draw_aura(
         px
     };
     if !images.blob(rect, pw, ph, frame) {
-        blob_halfblocks(f, rect, colors, app.wave_phase);
+        if !params.bars_only {
+            blob_halfblocks(f, rect, colors, app.wave_phase);
+        }
         if let (Some(b), Some(l)) = (band, levels) {
-            draw_spectrum_cells(f, b, &l, colors);
+            draw_spectrum_cells(f, b, l.levels(), colors);
         }
     }
     colors
-}
-
-/// Уровни столбиков (0..1): быстро вверх, плавно вниз; на паузе опадают.
-fn spectrum_levels(app: &mut App, ctx: &Ctx) -> [f32; crate::render::BARS] {
-    const N: usize = crate::render::BARS;
-    let raw = if app.engine.player.paused() { Vec::new() } else { app.engine.player.shared().spectrum() };
-    app.spec.resize(N, 0.0);
-    // Цель: максимум по группе полос, затем сглаживание по соседям — столбики не дёргаются поодиночке.
-    let mut target = [0.0f32; N];
-    for (i, t) in target.iter_mut().enumerate() {
-        let (a, b) = (i * raw.len() / N, ((i + 1) * raw.len() / N).max(i * raw.len() / N + 1));
-        *t = raw.get(a..b.min(raw.len())).map_or(0.0, |s| s.iter().cloned().fold(0.0, f32::max)).powf(1.3);
-    }
-    let blurred: [f32; N] = std::array::from_fn(|i| {
-        0.25 * target[i.saturating_sub(1)] + 0.5 * target[i] + 0.25 * target[(i + 1).min(N - 1)]
-    });
-    // Вверх — мягко, вниз — ещё медленнее; шаг по реальному времени кадра.
-    let (up, down) = ((ctx.dt * 32.0).min(1.0), (ctx.dt * 9.0).min(1.0));
-    let mut out = [0.0; N];
-    for (i, lv) in app.spec.iter_mut().enumerate() {
-        *lv += (blurred[i] - *lv) * if blurred[i] > *lv { up } else { down };
-        out[i] = *lv;
-    }
-    out
 }
 
 /// Спектр без картинок (терминал без kitty): блоки в 1/8 высоты в полосе `r`.
@@ -2416,7 +2446,7 @@ fn blob_halfblocks(f: &mut Frame, r: Rect, colors: Cols, t: f32) {
 
 /// Полноэкранный «сейчас играет»: крупная обложка со свечением в её цветах, текст справа.
 fn draw_stage(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
-    let Some(track) = app.engine.now.as_ref().map(|n| n.track.clone()) else {
+    let Some(track) = displayed_track(app) else {
         return;
     };
     let [left, right] = Layout::horizontal([Constraint::Percentage(52), Constraint::Min(30)]).areas(area);
@@ -2443,7 +2473,7 @@ fn draw_stage(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         height: gh.min(area.height),
     };
     let colors = to_cols(ctx.p.blob);
-    let speed = if app.engine.player.paused() { 0.15 } else { 0.6 };
+    let speed = if app.engine.playback_paused() { 0.15 } else { 0.6 };
     // Скорость меняется плавно — без рывка при паузе/запуске.
     app.blob_speed += (speed - app.blob_speed) * (ctx.dt * 2.0).min(1.0);
     app.wave_phase += ctx.dt * app.blob_speed;
@@ -2468,7 +2498,7 @@ fn draw_stage(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         }
         None => glow,
     };
-    draw_aura(f, app, ctx, glow, colors, if app.engine.player.paused() { 0.0 } else { 1.0 }, hole, band);
+    draw_aura(f, app, ctx, glow, colors, if app.engine.playback_paused() { 0.0 } else { 1.0 }, hole, band);
     match track.cover_uri() {
         Some(k) if app.images.contains(k) => {
             app.images.render(k, cover, f.buffer_mut(), ctx.cell_aspect);
@@ -2583,7 +2613,9 @@ fn draw_stage(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
         width: right.width.saturating_sub(2),
         ..right
     };
-    lyrics_panel(f, lyr, app, ctx, true);
+    if app.engine.lan_active_device().is_none() {
+        lyrics_panel(f, lyr, app, ctx, true);
+    }
 }
 
 /// Рамка с кнопками «назад · play/pause · вперёд»; ширина — `CONTROLS_W`.
@@ -2597,7 +2629,7 @@ fn control_box(f: &mut Frame, app: &mut App, ctx: &Ctx, r: Rect) {
         .border_style(Style::new().fg(ctx.p.dim.lerp(ctx.p.accent, 0.3).scale(0.8).color()));
     f.render_widget(b, r);
     // Nerd Font (Font Awesome, BMP): назад, play/pause, вперёд — escape-кодами, чтобы не терялись.
-    let play = if app.engine.player.paused() { "\u{f04b}" } else { "\u{f04c}" };
+    let play = if app.engine.playback_paused() { "\u{f04b}" } else { "\u{f04c}" };
     let buttons = [
         ("\u{f048}", 0u8, ctx.fg()),
         (play, 1, ctx.accent()),
@@ -2635,11 +2667,8 @@ fn draw_side(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let track = app
-        .engine.now
-        .as_ref()
-        .map(|n| n.track.clone())
-        .or_else(|| app.engine.loading_track.clone());
+    let remote = app.engine.lan_remote().map(|(_, state)| state);
+    let track = displayed_track(app);
     let Some(track) = track else {
         let p = Paragraph::new(vec![
             Line::raw(""),
@@ -2692,7 +2721,7 @@ fn draw_side(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     // Название вдвое крупнее (OSC 66), если влезает по ширине.
     let title = track.full_title();
     let big = ctx.big_text && title.width() * 2 + 2 <= text.width as usize;
-    draw_info(f, text, app, ctx, &track, big);
+    draw_info(f, text, app, ctx, &track, big, remote);
     if big {
         let n = title.chars().count().max(1);
         let runs = title
@@ -2733,7 +2762,7 @@ fn draw_side(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             }
         }
     }
-    if lyr.height > 2 && !app.lyrics_mode {
+    if lyr.height > 2 && !app.lyrics_mode && app.engine.lan_active_device().is_none() {
         let sep = Rect { height: 1, ..lyr };
         f.render_widget(
             Paragraph::new(Line::styled(
@@ -2751,7 +2780,70 @@ fn draw_side(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     }
 }
 
-fn draw_info(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx, t: &Track, big_title: bool) {
+pub(crate) fn displayed_track(app: &App) -> Option<Track> {
+    match app.engine.lan_active_device() {
+        Some((_, state)) => state.track.as_ref().map(lan_track_for_display),
+        None => app.engine.now.as_ref().map(|n| n.track.clone()).or_else(|| app.engine.loading_track.clone()),
+    }
+}
+
+fn lan_track_for_display(track: &yamusic_core::protocol::lan::Track) -> Track {
+    Track {
+        id: track.id.clone(),
+        title: track.title.clone(),
+        version: None,
+        duration_ms: Some(track.duration_ms),
+        available: true,
+        artists: track
+            .artists
+            .split(", ")
+            .filter(|name| !name.is_empty())
+            .map(|name| Artist {
+                id: String::new(),
+                name: name.to_owned(),
+                cover: None,
+                og_image: None,
+                cutout_cover: None,
+            })
+            .collect(),
+        albums: track
+            .album
+            .iter()
+            .map(|album| Album {
+                id: album.id.clone(),
+                title: album.title.clone(),
+                version: None,
+                year: album.year,
+                release_date: None,
+                genre: None,
+                cover_uri: None,
+                og_image: None,
+                track_count: None,
+                track_position: None,
+                kind: None,
+                content_warning: None,
+                artists: Vec::new(),
+                volumes: Vec::new(),
+            })
+            .collect(),
+        cover_uri: track.cover.clone(),
+        og_image: None,
+        lyrics_info: None,
+        content_warning: None,
+        r128: None,
+        preview: false,
+    }
+}
+
+fn draw_info(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    ctx: &Ctx,
+    t: &Track,
+    big_title: bool,
+    remote: Option<&yamusic_core::protocol::lan::Now>,
+) {
     let w = area.width as usize;
     let mut lines = Vec::new();
     if big_title {
@@ -2782,15 +2874,17 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx, t: &Track, big_tit
     ));
 
     let mut badges = vec![Span::raw(" ")];
-    if let Some(n) = &app.engine.now
-        && n.track.id == t.id
-    {
-        let i = &n.info;
-        let fmt = match (i.bits, i.codec.as_str()) {
-            (Some(b), c) => format!(" {c} {b}/{} ", khz(i.rate)),
-            (None, c) => format!(" {c} {} ", khz(i.rate)),
+    let local_now = app.engine.now.as_ref().filter(|n| n.track.id == t.id);
+    let quality = remote
+        .filter(|state| state.track.as_ref().is_some_and(|track| track.id == t.id))
+        .map(|state| (state.codec.as_str(), state.rate, state.bits, state.resampled_to))
+        .or_else(|| local_now.map(|n| (n.info.codec.as_str(), n.info.rate, n.info.bits, n.info.resampled_to)));
+    if let Some((codec, rate, bits, resampled_to)) = quality {
+        let fmt = match (bits, codec) {
+            (Some(b), c) => format!(" {c} {b}/{} ", khz(rate)),
+            (None, c) => format!(" {c} {} ", khz(rate)),
         };
-        let lossless = i.codec == "FLAC" || i.codec == "ALAC";
+        let lossless = codec == "FLAC" || codec == "ALAC";
         let bg = if lossless { ctx.p.accent } else { ctx.p.dim };
         badges.push(Span::styled(
             fmt,
@@ -2800,14 +2894,14 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx, t: &Track, big_tit
                 .add_modifier(Modifier::BOLD),
         ));
         badges.push(Span::raw(" "));
-        if let Some(to) = i.resampled_to {
+        if let Some(to) = resampled_to {
             badges.push(Span::styled(format!("→ {} ресемплинг ", khz(to)), ctx.accent()));
             badges.push(Span::styled("B ", ctx.accent().add_modifier(Modifier::BOLD)));
             badges.push(Span::styled("bit-perfect  ", ctx.dim()));
         }
-        match &n.origin {
-            Some(Origin::Library) => badges.push(Span::styled("● библиотека", ctx.dim())),
-            Some(Origin::Network { buf, .. }) => {
+        match local_now.map(|n| &n.origin) {
+            Some(Some(Origin::Library)) => badges.push(Span::styled("● библиотека", ctx.dim())),
+            Some(Some(Origin::Network { buf, .. })) => {
                 let p = buf.progress();
                 if p < 1.0 {
                     badges.push(Span::styled(format!("⇣ {:.0}%", p * 100.0), ctx.dim()));
@@ -2815,12 +2909,12 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App, ctx: &Ctx, t: &Track, big_tit
                     badges.push(Span::styled("⇣ скачан", ctx.dim()));
                 }
             }
-            None => {}
+            _ => {}
         }
     } else {
         badges.push(Span::styled(format!("{} загрузка…", ctx.spinner()), ctx.dim()));
     }
-    if app.engine.is_liked(t) {
+    if remote.map_or_else(|| app.engine.is_liked(t), |state| state.liked) {
         badges.push(Span::styled("  ", Style::new().fg(ctx.p.accent2.color())));
     }
     lines.push(Line::raw(""));
@@ -3357,8 +3451,15 @@ fn draw_player(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     f.render_widget(block, area);
     let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
 
-    let paused = app.engine.player.paused();
-    let (title, pos, dur) = match (&app.engine.now, &app.engine.loading_track) {
+    let remote = app.engine.lan_remote();
+    let paused = app.engine.playback_paused();
+    let (title, pos, dur) = if let Some((_, state)) = &remote {
+        let title = state.track.as_ref().map_or_else(|| "■ ничего не играет".into(), |track| {
+            format!("{} {} — {}", if paused { "⏸" } else { "▶" }, track.title, track.artists)
+        });
+        (title, state.position() as f64 / 1000.0, state.track.as_ref().map_or(0.0, |track| track.duration_ms as f64 / 1000.0))
+    } else {
+match (&app.engine.now, &app.engine.loading_track) {
         (_, Some(t)) => (
             format!("{} {} — {}", ctx.spinner(), t.full_title(), t.artist_names()),
             0.0,
@@ -3375,16 +3476,17 @@ fn draw_player(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
             n.track.duration_secs(),
         ),
         (None, None) => ("■ ничего не играет".into(), 0.0, 0.0),
+    }
     };
 
     // Строка 1: трек слева, состояние справа.
-    let vol = app.engine.player.volume();
+    let vol = app.engine.playback_volume();
     let vol_bar: String = (0..8).map(|i| if (i as f32) < vol * 8.0 { '▮' } else { '▯' }).collect();
     let mut right = vec![];
-    if app.engine.repeat_one {
+    if remote.as_ref().map_or(app.engine.repeat_one, |(_, state)| state.repeat) {
         right.push(Span::styled("⟲1 ", ctx.accent()));
     }
-    if app.engine.shuffle {
+    if remote.as_ref().map_or(app.engine.shuffle, |(_, state)| state.shuffle) {
         right.push(Span::styled("⤨ ", ctx.accent()));
     }
     right.push(Span::styled(format!("{} ", quality_label(app.engine.quality())), ctx.dim()));
@@ -3400,7 +3502,7 @@ fn draw_player(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     spans.push(Span::raw(" "));
     spans.extend(right);
     f.render_widget(Paragraph::new(Line::from(spans)), l1);
-    if app.kitty_text
+    if remote.is_none() && app.kitty_text
         && let Some(n) = &app.engine.now
         && let Some(o) = link_cells(f, l1.x + 3, l1.y, tw.saturating_sub(2) as u16, App::track_url(&n.track))
     {
@@ -3461,7 +3563,9 @@ fn draw_player(f: &mut Frame, area: Rect, app: &mut App, ctx: &Ctx) {
     f.render_widget(Paragraph::new(Line::from(sp)), l2);
 
     // Строка 3: контекст очереди.
-    let ctx_line = if app.engine.queue.items.is_empty() {
+    let ctx_line = if let Some((device, state)) = remote {
+        format!(" ⇄ {device} · {}", state.queue_title)
+    } else if app.engine.queue.items.is_empty() {
         String::new()
     } else {
         format!(
@@ -3546,9 +3650,15 @@ fn draw_help(f: &mut Frame, area: Rect, ctx: &Ctx) {
         ("t", "текст на весь экран"),
         ("v / клик по обложке", "сцена: обложка крупно + текст"),
         ("r / s", "повтор трека / перемешивание"),
-        ("Q", "качество: Lossless → Высокое → Экономия (Lossless — и для играющего, без паузы)"),
-        ("Y", "слушать на… (Ynison): перевести музыку на телефон или колонку; пока играет там, пробел/n/p/←→ управляют им"),
-        ("B", "после перехода на lossless с ресемплингом — перезапустить трек bit-perfect"),
+        (
+            "Q",
+            "качество: Lossless → Высокое → Экономия (Lossless — и для играющего, без паузы)",
+        ),
+        ("Y", "слушать на…: перенести очередь или управлять устройством"),
+        (
+            "B",
+            "после перехода на lossless с ресемплингом — перезапустить трек bit-perfect",
+        ),
         ("N", "выравнивание громкости вкл/выкл"),
         ("x", "плавный переход: выкл → 3 → 6 → 10 с"),
         ("S", "сохранить трек файлом: FLAC, MP3, AAC, HE-AAC, WAV"),

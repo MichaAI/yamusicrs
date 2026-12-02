@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use yamusic_core::api::{self, Track};
 use yamusic_core::config::{Config, Paths};
 use yamusic_core::engine::{self, Effect, Engine, Loadable, MY_WAVE, Screen};
+use yamusic_core::protocol::{Protocol, lan};
 
 pub use pages::{AlbumItem, ArtistItem, Page, PlaylistItem, Source};
 use pages::{Pages, Reply, Req};
@@ -73,6 +74,21 @@ impl From<&Track> for TrackItem {
                 })
                 .collect(),
             explicit: t.explicit(),
+        }
+    }
+}
+
+impl From<&lan::Track> for TrackItem {
+    fn from(t: &lan::Track) -> Self {
+        Self {
+            id: t.id.clone(), title: t.title.clone(), artists: t.artists.clone(),
+            version: String::new(),
+            album: t.album.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
+            cover: t.cover.as_deref().map(|uri| api::cover_url(uri, 400)),
+            thumb: t.cover.as_deref().map(|uri| api::cover_url(uri, 200)),
+            duration_ms: t.duration_ms, available: true,
+            album_id: t.album.as_ref().filter(|a| !a.id.is_empty()).map(|a| a.id.clone()),
+            artist_id: None, artist_list: Vec::new(), explicit: false,
         }
     }
 }
@@ -154,6 +170,14 @@ pub struct RemoteNow {
 }
 
 #[derive(uniffi::Record, Clone, PartialEq, Debug)]
+pub struct SharedOutput {
+    pub id: String,
+    pub name: String,
+    pub has_next: bool,
+    pub has_previous: bool,
+}
+
+#[derive(uniffi::Record, Clone, PartialEq, Debug)]
 pub struct PlayerState {
     pub phase: Phase,
     /// Нет сети: играет только скачанное.
@@ -163,6 +187,8 @@ pub struct PlayerState {
     pub loading: bool,
     pub paused: bool,
     pub position_ms: u64,
+    /// Экземпляр локального воспроизведения, в том числе при повторе того же трека.
+    pub playback_token: Option<u64>,
     pub liked: bool,
     /// «FLAC 24/96», «AAC 256»… — пусто, пока не играет.
     pub format: String,
@@ -182,6 +208,25 @@ pub struct PlayerState {
     /// Ynison: другие устройства и что играет на активном из них.
     pub devices: Vec<DeviceItem>,
     pub remote: Option<RemoteNow>,
+    pub lan_output: Option<SharedOutput>,
+}
+
+#[derive(uniffi::Record, Clone, PartialEq, Debug)]
+pub struct ProtocolData {
+    pub id: String,
+    pub title: String,
+    pub enabled: bool,
+    pub status: String,
+}
+
+#[derive(uniffi::Record, Clone, PartialEq, Debug)]
+pub struct LanDeviceData {
+    pub id: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub trusted: bool,
+    pub paired: bool,
+    pub online: bool,
 }
 
 /// Настройки звука и отчётов (как вкладка «Настройки» в TUI).
@@ -199,8 +244,9 @@ pub struct SettingsData {
     pub fast_start: bool,
     /// Список доиграл — дальше волна по нему.
     pub wave_after_list: bool,
-    /// Ynison: видно в «Слушать на…», можно управлять другими устройствами.
-    pub ynison: bool,
+    pub protocols: Vec<ProtocolData>,
+    pub lan_fingerprint: Option<String>,
+    pub lan_devices: Vec<LanDeviceData>,
     /// Офлайн-режим по своей воле: только скачанное.
     pub offline_mode: bool,
     /// Полная дата выхода альбома в его шапке.
@@ -225,6 +271,9 @@ pub struct SettingsData {
     pub eq_gains: Vec<f32>,
     /// `blob`, `spectrum` или `both` (блоб + спектр).
     pub visualizer: String,
+    pub spectrum_bars: u8,
+    pub spectrum_smoothing: u8,
+    pub spectrum_autosens: bool,
     /// Наплыв при ручной смене трека, с (0 — резко).
     pub switch_fade_secs: f32,
     /// Сохранять всё сыгранное (иначе — только коллекцию, остальное в кеш).
@@ -235,8 +284,6 @@ pub struct SettingsData {
     /// Вся библиотека: треков и ГиБ (с точностью 0,1).
     pub library_tracks: u32,
     pub library_gb: f32,
-    /// Состояние Ynison для подписи («играет здесь», «Яндекс не пускает…»).
-    pub ynison_status: String,
     /// Недавние поисковые запросы, свежие первыми.
     pub search_history: Vec<String>,
 }
@@ -293,6 +340,7 @@ enum Cmd {
     Prev,
     PrevTrack,
     Seek(u64),
+    SeekCurrent(String, Option<u64>, Option<String>, u64),
     PlayLikes(u32),
     PlayQueue(u32),
     SwitchQueue(u32),
@@ -318,6 +366,9 @@ enum Cmd {
     EqGain(u32, f32),
     EqReset,
     Visualizer(String),
+    SpectrumBars(u8),
+    SpectrumSmoothing(u8),
+    SpectrumAutosens(bool),
     ReportPlays(bool),
     FastStart(bool),
     WaveAfterList(bool),
@@ -332,7 +383,9 @@ enum Cmd {
     ArtistPhotos(Vec<String>),
     /// Стереть скачанное; `true` — только подобранное для офлайн-волны.
     ClearDownloads(bool),
-    Ynison(bool),
+    Protocol(Protocol, bool),
+    LanTrust(String, bool),
+    LanOutput(Option<String>),
     Transfer(String),
     RemotePlayPause,
     RemoteSkip(i64),
@@ -451,6 +504,10 @@ impl Core {
 
     pub fn seek(&self, position_ms: u64) {
         self.send(Cmd::Seek(position_ms));
+    }
+
+    pub fn seek_current(&self, track_id: String, token: Option<u64>, output_id: Option<String>, position_ms: u64) {
+        self.send(Cmd::SeekCurrent(track_id, token, output_id, position_ms));
     }
 
     /// Играть «Мне нравится» с трека `index` (по порядку из `on_likes`).
@@ -597,17 +654,26 @@ impl Core {
         self.send(Cmd::EqReset);
     }
 
-    /// `blob` или `spectrum`: спектр считается, только пока выбран он.
+    /// Фон плеера: `blob`, `spectrum` или `both`.
     pub fn set_visualizer(&self, kind: String) {
-        if let Some(sh) = SHARED.get() {
-            sh.set_spectrum(kind != "blob");
-        }
         self.send(Cmd::Visualizer(kind));
     }
 
-    /// Уровни спектра 0..1 (64 полосы), читаются прямо из потока вывода.
+    pub fn set_spectrum_bars(&self, bars: u8) {
+        self.send(Cmd::SpectrumBars(bars));
+    }
+
+    pub fn set_spectrum_smoothing(&self, smoothing: u8) {
+        self.send(Cmd::SpectrumSmoothing(smoothing));
+    }
+
+    pub fn set_spectrum_autosens(&self, enabled: bool) {
+        self.send(Cmd::SpectrumAutosens(enabled));
+    }
+
+    /// Готовые уровни столбиков 0..1 для отрисовки.
     pub fn spectrum(&self) -> Vec<f32> {
-        SHARED.get().map(|s| s.spectrum()).unwrap_or_default()
+        SHARED.get().map(|s| s.spectrum().levels().to_vec()).unwrap_or_default()
     }
 
     pub fn set_report_plays(&self, on: bool) {
@@ -681,7 +747,21 @@ impl Core {
     }
 
     pub fn set_ynison(&self, on: bool) {
-        self.send(Cmd::Ynison(on));
+        self.send(Cmd::Protocol(Protocol::Ynison, on));
+    }
+
+    pub fn set_protocol(&self, id: String, on: bool) {
+        if let Some(protocol) = Protocol::from_id(&id) {
+            self.send(Cmd::Protocol(protocol, on));
+        }
+    }
+
+    pub fn set_lan_trust(&self, id: String, trusted: bool) {
+        self.send(Cmd::LanTrust(id, trusted));
+    }
+
+    pub fn select_lan_output(&self, id: Option<String>) {
+        self.send(Cmd::LanOutput(id));
     }
 
     /// Перевести воспроизведение на устройство; пустая строка — сюда.
@@ -888,10 +968,10 @@ async fn run(paths: Paths, music: PathBuf, device_name: String, mut rx: Unbounde
         }
     };
     let shared = engine.player.shared();
-    shared.set_spectrum(engine.cfg.visualizer != "blob");
     let _ = SHARED.set(shared);
     engine.yn_kind = "ANDROID";
     engine.yn_title = Some(format!("yamusicrs · {device_name}"));
+    engine.start_protocols();
     let mut publisher = Publisher::default();
     let mut pages = Pages::default();
     // Карточки исполнителей: один запрос на исполнителя за запуск.
@@ -1087,21 +1167,27 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
     }
     match c {
         Cmd::PlayPause => e.toggle_pause(),
-        Cmd::Play => {
-            if idle || e.player.paused() {
-                e.toggle_pause();
-            }
-        }
-        Cmd::Pause => {
-            if !idle && !e.player.paused() {
-                e.toggle_pause();
-            }
-        }
+        Cmd::Play => e.set_playback_paused(false),
+        Cmd::Pause => e.set_playback_paused(true),
         Cmd::BitPerfect => e.restart_bit_perfect(),
         Cmd::Next => e.next(),
         Cmd::Prev => e.prev(),
         Cmd::PrevTrack => e.prev_track(),
         Cmd::Seek(ms) => e.seek_to(ms as f64 / 1000.0),
+        Cmd::SeekCurrent(track_id, token, output_id, ms) => {
+            let current = if let Some((id, state)) = e.lan_active_device() {
+                output_id.is_some_and(|output| output == id.to_string())
+                    && state.track.as_ref().is_some_and(|track| track.id == track_id)
+            } else {
+                output_id.is_none()
+                    && e.loading_track.is_none()
+                    && e.now.as_ref().is_some_and(|n| Some(n.token) == token && n.track.id == track_id)
+                    && e.player.position().is_some_and(|pos| Some(pos.token) == token)
+            };
+            if current {
+                e.seek_to(ms as f64 / 1000.0);
+            }
+        }
         Cmd::PlayLikes(i) => {
             if let Loadable::Ready(v) = &e.likes {
                 let v = v.clone();
@@ -1110,20 +1196,16 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
             }
         }
         Cmd::PlayQueue(i) => {
-            if (i as usize) < e.queue.items.len() {
+            if !e.lan_select_queue(i as usize, false) && (i as usize) < e.queue.items.len() {
                 e.play_index(i as usize);
             }
         }
         Cmd::SwitchQueue(i) => {
-            if (i as usize) < e.queue.items.len() {
+            if !e.lan_select_queue(i as usize, true) && (i as usize) < e.queue.items.len() {
                 e.switch_index(i as usize);
             }
         }
-        Cmd::ToggleLike => {
-            if let Some(t) = e.now.as_ref().map(|n| n.track.clone()) {
-                e.toggle_like(t);
-            }
-        }
+        Cmd::ToggleLike => e.toggle_playing_like(),
         Cmd::Dislike => e.dislike_current(),
         Cmd::Wave => {
             if e.offline {
@@ -1161,7 +1243,7 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
             pages.seeds.remove(&id);
         }
         Cmd::PlayFrom(Source::Queue, i) => {
-            if (i as usize) < e.queue.items.len() {
+            if !e.lan_select_queue(i as usize, false) && (i as usize) < e.queue.items.len() {
                 e.play_index(i as usize);
             }
         }
@@ -1237,7 +1319,19 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
         }
         Cmd::Visualizer(k) => {
             e.cfg.visualizer = k;
-            e.cfg.save(&e.paths);
+            e.apply_spectrum();
+        }
+        Cmd::SpectrumBars(bars) => {
+            e.cfg.spectrum.bars = bars;
+            e.apply_spectrum();
+        }
+        Cmd::SpectrumSmoothing(smoothing) => {
+            e.cfg.spectrum.smoothing = smoothing;
+            e.apply_spectrum();
+        }
+        Cmd::SpectrumAutosens(enabled) => {
+            e.cfg.spectrum.autosens = enabled;
+            e.apply_spectrum();
         }
         Cmd::ReportPlays(on) => {
             if on != e.cfg.report_plays {
@@ -1288,13 +1382,19 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
             e.cfg.smart_limit_gb = gb.max(0.0) as f64;
             e.cfg.save(&e.paths);
         }
-        Cmd::Ynison(on) => {
-            let flag = ynison_flag(&e.paths);
-            let _ = if on { std::fs::write(&flag, b"1") } else { std::fs::remove_file(&flag) };
-            if on != e.cfg.ynison {
-                e.toggle_ynison();
+        Cmd::Protocol(protocol, on) => {
+            if protocol == Protocol::Ynison {
+                let flag = ynison_flag(&e.paths);
+                let _ = if on {
+                    std::fs::write(&flag, b"1")
+                } else {
+                    std::fs::remove_file(&flag)
+                };
             }
+            e.set_protocol(protocol, on);
         }
+        Cmd::LanTrust(id, trusted) => e.set_lan_trust(&id, trusted),
+        Cmd::LanOutput(id) => e.choose_lan_output(id.as_deref()),
         Cmd::Transfer(id) => {
             let id = if id.is_empty() {
                 e.ynison.as_ref().map(|h| h.device_id.clone()).unwrap_or_default()
@@ -1325,16 +1425,8 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
             e.library.clear_stray();
         }
         Cmd::Refresh => e.refresh(),
-        Cmd::RepeatOne(on) => {
-            if on != e.repeat_one {
-                e.repeat_one = on;
-                // Заранее загруженный следующий больше не следующий (или наоборот).
-                e.player.clear_next();
-                e.next_loaded = None;
-                e.schedule_next();
-            }
-        }
-        Cmd::Shuffle(on) => e.shuffle = on,
+        Cmd::RepeatOne(on) => e.set_repeat_one(on),
+        Cmd::Shuffle(on) => e.set_shuffle(on),
         Cmd::AddToPlaylist(s, i, kind, title) => {
             if let Some(t) = source_tracks(e, pages, &s).and_then(|(_, v)| v.get(i as usize).cloned()) {
                 e.pl_op(engine::PlOp::Append { kind, title, track: t.full_id() });
@@ -1374,7 +1466,7 @@ struct Publisher {
     last_at: Option<Instant>,
     likes_dirty: bool,
     likes_sent: bool,
-    queue_mark: Option<(u64, usize)>,
+    queue_mark: Option<(u64, u64, usize, usize)>,
     playlists_mark: Option<(usize, u64, usize)>,
     downloaded_mark: Option<usize>,
     settings: Option<SettingsData>,
@@ -1402,10 +1494,17 @@ impl Publisher {
             self.likes_dirty = false;
             self.likes_sent = true;
         }
-        let mark = (e.queue.generation, e.queue.items.len());
+        let remote = e.lan_active_device().map(|(_, state)| state);
+        let mark = remote.map_or((0, e.queue.generation, 0, e.queue.items.len()), |state| {
+            (state.claim, state.queue_id, state.queue_start, state.queue.len())
+        });
         if self.queue_mark != Some(mark) {
             self.queue_mark = Some(mark);
-            l.on_queue(e.queue.title.clone(), e.queue.items.iter().map(TrackItem::from).collect());
+            if let Some(remote) = remote {
+                l.on_queue(remote.queue_title.clone(), remote.queue.iter().map(TrackItem::from).collect());
+            } else {
+                l.on_queue(e.queue.title.clone(), e.queue.items.iter().map(TrackItem::from).collect());
+            }
         }
         let pls = match &e.playlists {
             Loadable::Ready(v) => v.as_slice(),
@@ -1440,7 +1539,31 @@ impl Publisher {
             report_plays: e.cfg.report_plays,
             fast_start: e.cfg.fast_start,
             wave_after_list: e.cfg.wave_after_list,
-            ynison: e.cfg.ynison,
+            protocols: Protocol::ALL
+                .into_iter()
+                .map(|protocol| ProtocolData {
+                    id: protocol.id().into(),
+                    title: protocol.title().into(),
+                    enabled: e.protocol_enabled(protocol),
+                    status: e.protocol_status(protocol),
+                })
+                .collect(),
+            lan_fingerprint: e.lan_fingerprint(),
+            lan_devices: if e.cfg.lan {
+                e.lan_devices()
+                    .into_iter()
+                    .map(|device| LanDeviceData {
+                        id: device.id,
+                        name: device.name,
+                        fingerprint: device.fingerprint,
+                        trusted: device.trusted,
+                        paired: device.paired,
+                        online: device.online,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             offline_mode: e.cfg.offline_mode,
             full_release_date: e.cfg.full_release_date,
             album_similar: e.cfg.album_similar,
@@ -1455,13 +1578,15 @@ impl Publisher {
             eq_enabled: e.cfg.eq_enabled,
             eq_gains: e.cfg.eq_gains.clone(),
             visualizer: e.cfg.visualizer.clone(),
+            spectrum_bars: e.cfg.spectrum.bars,
+            spectrum_smoothing: e.cfg.spectrum.smoothing,
+            spectrum_autosens: e.cfg.spectrum.autosens,
             switch_fade_secs: e.cfg.switch_fade_secs,
             keep_played: e.keep_played(),
             cache_used_gb: gib(e.library.stray_bytes()),
             cache_limit_gb: e.cfg.cache_gb as f32,
             library_tracks: e.library.stats().0 as u32,
             library_gb: gib(e.library.stats().1),
-            ynison_status: e.ynison_label(),
             search_history: e.state.search_history.clone(),
         };
         if self.settings.as_ref() != Some(&settings) {
@@ -1486,20 +1611,18 @@ fn snapshot(e: &Engine) -> PlayerState {
     // новая, и экран на миг рассогласовывался (в карусели мелькала прошлая обложка).
     let track = e.loading_track.as_ref().or(e.now.as_ref().map(|n| &n.track));
     let now = e.now.as_ref().filter(|_| e.loading_track.is_none());
-    let format = now
-        .filter(|n| n.info.rate > 0)
-        .map(|n| match n.info.bits {
-            Some(b) => format!("{} {b}/{}", n.info.codec, khz(n.info.rate)),
-            None => format!("{} {}", n.info.codec, khz(n.info.rate)),
-        })
-        .unwrap_or_default();
-    PlayerState {
+    let format = now.map_or_else(String::new, |n| {
+        playback_format(&n.info.codec, n.info.rate, n.info.bits)
+    });
+    let shared_lan = e.lan_session_active();
+    let mut state = PlayerState {
         phase,
         offline: e.offline,
         track: track.map(TrackItem::from),
         loading: e.loading_track.is_some(),
         paused: e.player.paused() || (e.now.is_none() && e.loading_track.is_none()),
         position_ms: now.map_or(0, |n| (n.pos * 1000.0) as u64),
+        playback_token: now.map(|n| n.token),
         liked: track.is_some_and(|t| e.is_liked(t)),
         format,
         queue_title: e.queue.title.clone(),
@@ -1515,12 +1638,13 @@ fn snapshot(e: &Engine) -> PlayerState {
         likes_loading: matches!(e.likes, Loadable::Loading),
         repeat_one: e.repeat_one,
         shuffle: e.shuffle,
-        devices: e
+        devices: if shared_lan { Vec::new() } else { e
             .yn_devices()
             .into_iter()
             .map(|(id, title, kind, active, can_play)| DeviceItem { id, title, kind, active, can_play })
-            .collect(),
-        remote: e.yn_remote().and_then(|(device, q, st)| {
+            .collect() },
+        lan_output: None,
+        remote: (!shared_lan).then(|| e.yn_remote()).flatten().and_then(|(device, q, st)| {
             let p = usize::try_from(q.index).ok().and_then(|i| q.items.get(i))?;
             Some(RemoteNow {
                 device,
@@ -1533,11 +1657,48 @@ fn snapshot(e: &Engine) -> PlayerState {
                 has_next: (q.index as usize) + 1 < q.items.len(),
             })
         }),
+    };
+    if let Some((id, shared)) = e.lan_active_device() {
+        state.track = shared.track.as_ref().map(TrackItem::from);
+        state.loading = false;
+        state.paused = shared.paused;
+        state.position_ms = shared.position();
+        state.playback_token = None;
+        state.liked = shared.liked;
+        state.format = playback_format(&shared.codec, shared.rate, shared.bits);
+        state.queue_title = shared.queue_title.clone();
+        state.queue_pos = shared.queue_index.and_then(|i| i.checked_sub(shared.queue_start)).and_then(|i| u32::try_from(i).ok());
+        state.queue_len = shared.queue.len() as u32;
+        state.wave = shared.wave;
+        state.wave_seeds.clear();
+        state.wave_name = if shared.wave { shared.queue_title.clone() } else { String::new() };
+        state.wave_loading = false;
+        state.repeat_one = shared.repeat;
+        state.shuffle = shared.shuffle;
+        state.remote = None;
+        state.lan_output = Some(SharedOutput {
+            id: id.to_string(),
+            name: e.lan_remote().map_or_else(String::new, |(name, _)| name),
+            has_next: shared.has_next,
+            has_previous: shared.has_prev,
+        });
     }
+    state
+
 }
 
 fn ynison_flag(p: &Paths) -> PathBuf {
     p.token_file.with_file_name("ynison-on")
+}
+
+fn playback_format(codec: &str, rate: u32, bits: Option<u32>) -> String {
+    if codec.is_empty() || rate == 0 {
+        return String::new();
+    }
+    match bits {
+        Some(bits) => format!("{codec} {bits}/{}", khz(rate)),
+        None => format!("{codec} {}", khz(rate)),
+    }
 }
 
 fn khz(rate: u32) -> String {

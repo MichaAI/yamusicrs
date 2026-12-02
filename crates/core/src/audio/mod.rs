@@ -11,6 +11,7 @@ pub mod dsp;
 pub mod pipewire;
 mod resample;
 pub mod source;
+pub mod spectrum;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -74,8 +75,7 @@ pub struct Shared {
     epoch: std::time::Instant,
     eq: Mutex<dsp::EqParams>,
     eq_version: AtomicU32,
-    spectrum: dsp::Spectrum,
-    spectrum_on: AtomicBool,
+    spectrum: Arc<spectrum::Spectrum>,
 }
 
 impl Shared {
@@ -93,12 +93,8 @@ impl Shared {
         self.paused.load(Ordering::Relaxed)
     }
 
-    pub fn set_spectrum(&self, on: bool) {
-        self.spectrum_on.store(on, Ordering::Relaxed);
-    }
-
-    /// Уровни спектра 0..1 (см. [`dsp::SPECTRUM_BANDS`]); пусто, пока расчёт выключен.
-    pub fn spectrum(&self) -> Vec<f32> {
+    /// Готовые уровни столбиков 0..1 для отрисовки.
+    pub fn spectrum(&self) -> spectrum::SpectrumFrame {
         self.spectrum.read()
     }
 
@@ -110,7 +106,7 @@ impl Shared {
             shared: self.clone(),
             channels: channels.max(1) as usize,
             eq: dsp::Equalizer::new(rate, channels as usize),
-            analyzer: dsp::Analyzer::new(rate, channels as usize),
+            spectrum_input: self.spectrum.input(rate, channels.max(1) as usize),
         }
     }
 
@@ -171,7 +167,7 @@ pub struct Filler {
     /// Прошлый блок уже был на паузе (затух): кольцо не читаем, пока не продолжат.
     was_paused: bool,
     eq: dsp::Equalizer,
-    analyzer: dsp::Analyzer,
+    spectrum_input: Option<spectrum::Input>,
 }
 
 impl Filler {
@@ -213,8 +209,9 @@ impl Filler {
             self.eq.configure(&p, ver);
         }
         self.eq.process(&mut out[..take]);
-        self.analyzer.enabled = shared.spectrum_on.load(Ordering::Relaxed);
-        self.analyzer.push(&out[..take], &shared.spectrum);
+        if let Some(input) = &mut self.spectrum_input {
+            input.push(&out[..take]);
+        }
 
         if let Some(down) = ramp {
             let frames = (take / self.channels).max(1);
@@ -331,8 +328,7 @@ impl Player {
             epoch: std::time::Instant::now(),
             eq: Mutex::new(dsp::EqParams::default()),
             eq_version: AtomicU32::new(0),
-            spectrum: dsp::Spectrum::default(),
-            spectrum_on: AtomicBool::new(false),
+            spectrum: Arc::default(),
         });
         let out = output(shared.clone())?;
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -465,9 +461,12 @@ impl Player {
         self.shared.eq_version.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Включает/выключает расчёт спектра (выключенный не тратит CPU).
-    pub fn set_spectrum(&self, on: bool) {
-        self.shared.spectrum_on.store(on, Ordering::Relaxed);
+    pub fn set_spectrum(&self, on: bool, params: spectrum::SpectrumParams) {
+        self.shared.spectrum.configure(on, params);
+    }
+
+    pub fn spectrum(&self) -> spectrum::SpectrumFrame {
+        self.shared.spectrum()
     }
 
     /// Общее состояние: через него интерфейс читает спектр без обращения к движку.

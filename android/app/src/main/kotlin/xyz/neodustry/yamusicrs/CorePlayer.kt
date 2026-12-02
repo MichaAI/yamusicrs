@@ -72,7 +72,14 @@ class CorePlayer(private val app: YaApp) : SimpleBasePlayer(Looper.getMainLooper
             app.state.collect { s ->
                 val was = cur
                 cur = s
-                if (s.playing() != was.playing()) onPlayingChanged(s.playing())
+                if (s?.lanOutput != null && was?.lanOutput == null) {
+                    resumeOnGain = false
+                    if (hasFocus) audio.abandonAudioFocusRequest(focusRequest)
+                    hasFocus = false
+                }
+                val audible = s.playing() && s?.lanOutput == null
+                val wasAudible = was.playing() && was?.lanOutput == null
+                if (audible != wasAudible) onPlayingChanged(audible)
                 // Позиция тикает четыре раза в секунду, но сессия считает её сама (экстраполяция):
                 // пересобираем состояние, только когда изменилось что-то ещё или позицию перемотали.
                 // Иначе система четыре раза в секунду обновляет уведомление и пульты.
@@ -119,6 +126,7 @@ class CorePlayer(private val app: YaApp) : SimpleBasePlayer(Looper.getMainLooper
     }
 
     private fun onFocus(change: Int) {
+        if (cur?.lanOutput != null) return
         ylog("аудиофокус: $change")
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
@@ -172,8 +180,8 @@ class CorePlayer(private val app: YaApp) : SimpleBasePlayer(Looper.getMainLooper
         val items = app.queue.value.second
         val pos = s.queuePos?.toInt()
         val inQueue = pos != null && pos in items.indices && items[pos].id == t.id
-        val hasPrev = pos != null && pos > 0
-        val hasNext = s.wave || (pos != null && pos + 1 < s.queueLen.toInt()) || app.settings.value?.waveAfterList == true
+        val hasPrev = s.lanOutput?.hasPrevious ?: (pos != null && pos > 0)
+        val hasNext = s.lanOutput?.hasNext ?: (s.wave || (pos != null && pos + 1 < s.queueLen.toInt()) || app.settings.value?.waveAfterList == true)
         fun neighbour(uid: String, n: uniffi.yamusic_android.TrackItem?): MediaItemData {
             val m = MediaMetadata.Builder()
                 .setTitle(n?.title ?: "")
@@ -191,9 +199,9 @@ class CorePlayer(private val app: YaApp) : SimpleBasePlayer(Looper.getMainLooper
             .setIsSeekable(true)
             .build()
         val list = buildList {
-            if (hasPrev) add(neighbour("prev", if (inQueue) items.getOrNull(pos!! - 1) else null))
+            if (hasPrev) add(neighbour("prev", if (inQueue) items.getOrNull(requireNotNull(pos) - 1) else null))
             add(data)
-            if (hasNext) add(neighbour("next", if (inQueue) items.getOrNull(pos!! + 1) else null))
+            if (hasNext) add(neighbour("next", if (inQueue) items.getOrNull(requireNotNull(pos) + 1) else null))
         }
         curIndex = if (hasPrev) 1 else 0
         val playing = !s.paused

@@ -8,7 +8,7 @@ struct Params {
     b: array<vec4<f32>, 7>,   // шары кадра (x, y, r, —) — считаются на CPU (render::balls)
     bars: vec4<f32>,          // полоса спектра в долях кадра (x0, y0, x1, y1); x1 <= x0 — нет спектра
     lv: array<vec4<f32>, 8>,  // уровни 32 столбиков
-    fl: vec4<f32>,            // x = 1: без блоба, только столбики; y = 1: столбики с тенью
+    fl: vec4<f32>,            // x = 1: без блоба, только столбики; y = 1: столбики с тенью; z: число столбиков
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -30,7 +30,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 // Расстояние до столбика i (скруглённая капсула); dy сдвигает его вниз — для тени.
 fn bar_sd(uv: vec2<f32>, i: u32, dy: f32) -> f32 {
     let aspect = P.p.z;
-    let slot = (P.bars.z - P.bars.x) / 32.0;
+    let slot = (P.bars.z - P.bars.x) / P.fl.z;
     let bw = slot * aspect * 0.62;
     let cx = P.bars.x + (f32(i) + 0.5) * slot;
     let total = P.bars.w - P.bars.y;
@@ -73,8 +73,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if (P.fl.x > 0.5) { out = vec4<f32>(0.0); }
     // Спектр: столбики с круглыми концами в полосе между обложкой и текстом;
     // поверх блоба (fl.y) — с мягкой тенью.
-    if (P.bars.z > P.bars.x) {
-        let n = 32.0;
+    if (P.bars.z > P.bars.x && P.fl.z > 0.0) {
+        let n = P.fl.z;
         let slot = (P.bars.z - P.bars.x) / n;
         let bw = slot * aspect * 0.62;
         let xu = (in.uv.x - P.bars.x) / slot;

@@ -4,9 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -15,81 +14,97 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
 import uniffi.yamusic_android.Core
-import kotlin.math.min
-import kotlin.math.pow
 
 /** Что рисовать на фоне и откуда брать спектр; обновляется из настроек. */
 object Viz {
     /** `blob`, `spectrum` или `both`. */
     var kind by androidx.compose.runtime.mutableStateOf("blob")
+    val showsSpectrum: Boolean get() = kind == "spectrum" || kind == "both"
     var core: Core? = null
 }
-
-private const val BARS = 32
 
 /**
  * Спектр вместо блоба: столбики растут от нижнего края, цвета — из палитры обложки.
  * Уровни читаются прямо из потока вывода; кадр перерисовывается только в фазе рисования.
  */
 @Composable
-fun SpectrumBackdrop(colors: List<Color>, playing: Boolean, modifier: Modifier = Modifier, backdrop: Boolean = true) {
-    val levels = remember { FloatArray(BARS) }
-    val target = remember { FloatArray(BARS) }
-    var tick by remember { mutableIntStateOf(0) }
-    val play by rememberUpdatedState(playing)
-    LaunchedEffect(Unit) {
-        var last = 0L
-        while (true) {
-            withFrameNanos { now ->
-                val dt = if (last == 0L) 0f else ((now - last) / 1e9f).coerceAtMost(0.1f)
-                last = now
-                val raw = if (play) Viz.core?.spectrum().orEmpty() else emptyList()
-                for (i in 0 until BARS) {
-                    // 64 полос ядра → BARS столбцов (максимум из пары).
-                    target[i] = if (raw.size >= BARS * 2) maxOf(raw[i * 2], raw[i * 2 + 1]).pow(1.3f) else 0f
-                }
-                // Сглаживание по соседям, затем плавный подъём и более медленный спад по времени кадра.
-                val up = min(dt * 32f, 1f)
-                val down = min(dt * 9f, 1f)
-                for (i in 0 until BARS) {
-                    val t = 0.25f * target[maxOf(i - 1, 0)] + 0.5f * target[i] + 0.25f * target[min(i + 1, BARS - 1)]
-                    levels[i] += (t - levels[i]) * (if (t > levels[i]) up else down)
-                }
-                tick++
+fun SpectrumBackdrop(
+    colors: List<Color>,
+    modifier: Modifier = Modifier,
+    backdrop: Boolean = true,
+    showBars: Boolean = true,
+    peakRange: (() -> ClosedFloatingPointRange<Float>?)? = null,
+) {
+    val levels = remember { mutableStateOf(emptyList<Float>()) }
+    if (showBars) {
+        LaunchedEffect(Unit) {
+            while (true) {
+                withFrameNanos { levels.value = Viz.core?.spectrum().orEmpty() }
             }
         }
     }
     val base = colors.firstOrNull() ?: Color(0xFF202020)
     val top = colors.getOrNull(1) ?: base
     val bottom = colors.getOrNull(2) ?: top
-    Canvas(modifier) {
-        tick.let { }
+    var canvasBounds by remember { mutableStateOf(0f..0f) }
+    val measure = if (peakRange != null) Modifier.onGloballyPositioned {
+        canvasBounds = it.localToRoot(Offset.Zero).y..it.localToRoot(Offset(0f, it.size.height.toFloat())).y
+    } else Modifier
+    Canvas(modifier.then(measure)) {
         if (backdrop) drawRect(Brush.verticalGradient(listOf(base.copy(alpha = 0.35f), base.copy(alpha = 0.12f))))
-        val gap = 6.dp.toPx()
-        val w = (size.width - gap * (BARS + 1)) / BARS
+        val bars = levels.value
+        if (!showBars || bars.isEmpty()) return@Canvas
+        val slot = size.width / bars.size
+        val gap = minOf(6.dp.toPx(), slot * 0.38f)
+        val w = slot - gap
+        if (w <= 0f || size.height <= 0f) return@Canvas
+        val range = peakRange?.invoke()?.let { peaks ->
+            val rootHeight = canvasBounds.endInclusive - canvasBounds.start
+            // Во время перехода границы могут появиться на разных кадрах.
+            if (!rootHeight.isFinite() || rootHeight <= 0f) return@let null
+            val scale = size.height / rootHeight
+            val near = ((peaks.endInclusive - canvasBounds.start) * scale).coerceIn(0f, size.height)
+            val cover = (peaks.start - canvasBounds.start) * scale
+            val far = (if (cover < near - 24.dp.toPx()) cover else near - 72.dp.toPx()).coerceIn(0f, near)
+            (size.height - near)..(size.height - far)
+        }
         val maxH = size.height * 0.62f
-        for (i in 0 until BARS) {
-            val h = (levels[i] * maxH).coerceAtLeast(w)
-            val x = gap + i * (w + gap)
-            if (!backdrop) {
+        val minH = minOf(4.dp.toPx(), w, maxH)
+        for ((i, level) in bars.withIndex()) {
+            val height = if (range != null) {
+                // Тихие полосы подрастают от края, основные пики двигаются в пределах заданной зоны.
+                val threshold = 0.12f
+                val reach = (level / threshold).coerceIn(0f, 1f)
+                val peak = ((level - threshold) / (1f - threshold)).coerceIn(0f, 1f)
+                range.start * reach + (range.endInclusive - range.start) * peak
+            } else level * maxH
+            val h = height.coerceAtLeast(minH)
+            val radius = minOf(w, h) / 2f
+            val x = gap / 2f + i * slot
+            if (!backdrop && range == null) {
                 // Мягкая тень поверх блоба: три слоя, шире и прозрачнее к краю.
                 for ((grow, a) in listOf(3.dp.toPx() to 0.06f, 2.dp.toPx() to 0.08f, 1.dp.toPx() to 0.1f)) {
                     drawRoundRect(
                         Color.Black,
                         topLeft = Offset(x - grow, size.height - h - grow + 2.dp.toPx()),
                         size = Size(w + grow * 2, h + grow * 2),
-                        cornerRadius = CornerRadius(w / 2 + grow, w / 2 + grow),
+                        cornerRadius = CornerRadius(radius + grow),
                         alpha = a,
                     )
                 }
             }
             drawRoundRect(
-                Brush.verticalGradient(listOf(top, bottom), startY = size.height - h, endY = size.height),
+                Brush.verticalGradient(
+                    listOf(top, if (range != null) bottom.copy(alpha = 0.24f) else bottom),
+                    startY = size.height - h,
+                    endY = size.height,
+                ),
                 topLeft = Offset(x, size.height - h),
                 size = Size(w, h),
-                cornerRadius = CornerRadius(w / 2, w / 2),
+                cornerRadius = CornerRadius(radius),
                 alpha = 0.55f,
             )
         }

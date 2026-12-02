@@ -23,9 +23,14 @@ use crate::offline_wave;
 use crate::tinyml::EventKind;
 use crate::ynison;
 
+use crate::protocol::lan::Control as LanControl;
+
+mod lan;
+mod protocols;
 mod smart;
 mod yn;
 
+pub use lan::LanDevice;
 pub use smart::SmartReport;
 
 /// Ответы фоновых задач движка. Интерфейс получает их из канала, отданного в
@@ -52,6 +57,11 @@ pub enum Msg {
     Playlists(Result<Vec<Playlist>, String>),
     Personal(Result<Vec<api::PersonalPlaylist>, String>),
     Ynison(ynison::Event),
+    Lan(u64, crate::protocol::lan::Event),
+    LanPrepared {
+        id: u64,
+        result: Result<(Vec<Track>, audio::Source, Origin), String>,
+    },
     /// Треки очереди, пришедшей с другого устройства.
     YnisonQueue {
         generation: u64,
@@ -338,6 +348,7 @@ pub struct Engine {
     /// Пользователь сам переключил трек — смена токена не «естественный» конец.
     user_switch: bool,
     error_streak: u32,
+    lan: lan::LanState,
     /// Ynison: соединение, последнее известное состояние и активны ли мы.
     pub ynison: Option<ynison::Handle>,
     pub yn: Option<ynison::Remote>,
@@ -376,7 +387,7 @@ impl Engine {
     /// очередь прошлого запуска и начинает вход (или офлайн-режим, если `offline`).
     pub fn new(
         tx: UnboundedSender<Msg>,
-        cfg: Config,
+        mut cfg: Config,
         paths: Paths,
         offline: bool,
         output: OutputFactory,
@@ -396,8 +407,10 @@ impl Engine {
             }
         });
         let player = Player::with_output(atx, volume, output)?;
+        cfg.spectrum = cfg.spectrum.validated();
         player.set_crossfade(state.crossfade.unwrap_or(cfg.crossfade_secs));
         player.set_eq(eq_params(&cfg));
+        player.set_spectrum(cfg.visualizer != "blob", cfg.spectrum);
         let library = Library::open(cfg.library_dir.clone(), paths.index_file.clone(), cfg.library_max_gb);
         let mut e = Self {
             tx,
@@ -466,6 +479,7 @@ impl Engine {
             user_switch: false,
             error_streak: 0,
             ynison: None,
+            lan: Default::default(),
             yn: None,
             yn_active: false,
             yn_connected: false,
@@ -613,9 +627,12 @@ impl Engine {
     pub fn tick(&mut self) {
         // Умное скачивание не зависит от того, играет ли что-то.
         self.smart_tick();
+        self.lan_tick();
         let Some(pos) = self.player.position() else {
+            self.lan_sync();
             return;
         };
+        let (token, secs) = (pos.token, pos.secs);
         match &mut self.now {
             Some(n) if n.token == pos.token => {
                 n.pos = pos.secs;
@@ -627,6 +644,8 @@ impl Engine {
             }
             _ => self.on_track_started(pos),
         }
+        self.lan_track_ready(token, secs);
+        self.lan_sync();
         // Сторож вывода: звук есть, а вывод его не берёт — сообщаем и пробуем переподключиться.
         if self.player.stalled(Duration::from_secs(2)) {
             if self.last_stall.is_none_or(|t| t.elapsed() > self.stall_backoff) {
@@ -757,6 +776,8 @@ impl Engine {
                 Err(e) => self.likes = Loadable::Failed(e),
             },
             Msg::Ynison(ev) => self.on_ynison(ev),
+            Msg::Lan(generation, event) => self.on_lan(generation, event),
+            Msg::LanPrepared { id, result } => self.on_lan_prepared(id, result),
             Msg::YnisonQueue {
                 generation,
                 queue,
@@ -1261,7 +1282,7 @@ impl Engine {
             return;
         }
         let start = start.min(tracks.len() - 1);
-        let start = if self.shuffle {
+        let start = if self.lan_active_device().map_or(self.shuffle, |(_, state)| state.shuffle) {
             let first = tracks.remove(start);
             tracks.shuffle(&mut rand::rng());
             tracks.insert(0, first);
@@ -1269,8 +1290,10 @@ impl Engine {
         } else {
             start
         };
-        self.replace_queue(tracks, QueueKind::List, title);
-        self.play_index(start);
+        if !self.lan_start_list(&tracks, start, &title) {
+            self.replace_queue(tracks, QueueKind::List, title);
+            self.play_index(start);
+        }
     }
 
     /// Трейлер исполнителя или альбома (`kind` — `artists`/`albums`): фрагменты подряд, без перемешивания.
@@ -1344,10 +1367,24 @@ impl Engine {
     }
 
     fn play_index_with(&mut self, idx: usize, start: f64, paused: bool, fetcher: Opener) {
-        self.resume_at = None;
-        let Some(token) = self.alloc_token(idx) else {
+        let Some((token, track)) = self.request_index(idx, paused) else {
             return;
         };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let r = fetcher.open(&track).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Opened {
+                token,
+                next: false,
+                start,
+                result: r,
+            });
+        });
+    }
+
+    fn request_index(&mut self, idx: usize, paused: bool) -> Option<(Token, Track)> {
+        self.resume_at = None;
+        let token = self.alloc_token(idx)?;
         if let Some(now) = &self.now {
             self.report_end(now.token, now.pos, true);
         }
@@ -1364,16 +1401,7 @@ impl Engine {
         if let Some(c) = track.cover_uri() {
             self.emit(Effect::Cover(c.to_string()));
         }
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let r = fetcher.open(&track).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Opened {
-                token,
-                next: false,
-                start,
-                result: r,
-            });
-        });
+        Some((token, track))
     }
 
     /// Чем открывать треки: загрузчик, а без сети — только локальная библиотека.
@@ -1430,6 +1458,13 @@ impl Engine {
     /// Применяет и сохраняет настройки эквалайзера из конфига.
     pub fn apply_eq(&mut self) {
         self.player.set_eq(eq_params(&self.cfg));
+        self.cfg.save(&self.paths);
+    }
+
+    pub fn apply_spectrum(&mut self) {
+        self.cfg.spectrum = self.cfg.spectrum.validated();
+        self.player
+            .set_spectrum(self.cfg.visualizer != "blob", self.cfg.spectrum);
         self.cfg.save(&self.paths);
     }
 
@@ -1561,6 +1596,7 @@ impl Engine {
 
     /// Волна без сети по сидам пресета: та же программа TinyMl, сиды — вид волны (`title` — название очереди).
     pub fn start_offline_wave_with(&mut self, seeds: Vec<String>, title: String) {
+        if self.lan_start_wave(&seeds, &title) { return; }
         let Some(store) = self.owave_store.as_ref() else {
             self.notice("Офлайн-волна ещё не готова: программа скачивается, когда есть сеть".into());
             return;
@@ -1756,6 +1792,7 @@ impl Engine {
     }
 
     pub fn next(&mut self) {
+        if self.lan_forward(LanControl::Next) { return; }
         let cur = self.queue.pos.unwrap_or(0);
         let idx = if self.repeat_one {
             (cur + 1 < self.queue.items.len()).then_some(cur + 1)
@@ -1801,6 +1838,7 @@ impl Engine {
     }
 
     pub fn prev(&mut self) {
+        if self.lan_forward(LanControl::Previous) { return; }
         // Пока грузится выбранный трек, `now` — ещё прежний: его не перематываем, а листаем дальше назад.
         if self.loading_track.is_none() && self.now.as_ref().is_some_and(|n| n.pos > 4.0) {
             self.seek_to(0.0);
@@ -1811,6 +1849,7 @@ impl Engine {
 
     /// Предыдущий трек очереди без «сначала в начало текущего» — для свайпа.
     pub fn prev_track(&mut self) {
+        if self.lan_forward(LanControl::PreviousTrack) { return; }
         if let Some(p) = self.queue.pos
             && let Some(i) = (0..p).rev().find(|&i| self.playable(i))
         {
@@ -1818,7 +1857,40 @@ impl Engine {
         }
     }
 
+    pub fn playback_paused(&self) -> bool {
+        self.lan_active_device().map_or(self.player.paused(), |(_, state)| state.paused)
+    }
+
+    pub fn set_playback_paused(&mut self, paused: bool) {
+        if self.lan_forward(LanControl::Pause(paused)) {
+            return;
+        }
+        let idle = self.now.is_none() && self.loading_track.is_none();
+        if if paused { !idle && !self.player.paused() } else { idle || self.player.paused() } {
+            self.toggle_pause();
+        }
+    }
+
+    pub fn playback_volume(&self) -> f32 {
+        self.lan_active_device().map_or(self.player.volume(), |(_, state)| f32::from(state.volume) / 100.0)
+    }
+
+    pub fn set_repeat_one(&mut self, on: bool) {
+        if self.lan_forward(LanControl::Repeat(on)) || on == self.repeat_one { return; }
+        self.repeat_one = on;
+        self.player.clear_next();
+        self.next_loaded = None;
+        self.schedule_next();
+    }
+
+    pub fn set_shuffle(&mut self, on: bool) {
+        if !self.lan_forward(LanControl::Shuffle(on)) {
+            self.shuffle = on;
+        }
+    }
+
     pub fn toggle_pause(&mut self) {
+        if self.lan_forward(LanControl::Toggle) { return; }
         // Трек ждёт связи (вход ещё идёт): «играть» значит «включи, как подключишься».
         if self.now.is_none() && self.resume_at.is_some() && self.opener().is_none() {
             self.play_when_online = !self.play_when_online;
@@ -1838,10 +1910,11 @@ impl Engine {
     }
 
     pub fn seek_to(&mut self, secs: f64) {
+        if self.lan_forward(LanControl::Position((secs * 1000.0) as u64)) { return; }
         let Some(now) = &mut self.now else { return };
         let dur = now.track.duration_secs();
         let s = if dur > 0.0 {
-            secs.clamp(0.0, dur - 0.5)
+            secs.clamp(0.0, (dur - 0.5).max(0.0))
         } else {
             secs.max(0.0)
         };
@@ -1852,6 +1925,7 @@ impl Engine {
     }
 
     pub fn seek_by(&mut self, d: f64) {
+        if self.lan_forward(LanControl::Seek(d.round() as i32)) { return; }
         if let Some(p) = self.now.as_ref().map(|n| n.pos) {
             self.seek_to(p + d);
         }
@@ -1859,6 +1933,7 @@ impl Engine {
 
     pub fn set_volume(&mut self, v: f32) {
         let v = v.clamp(0.0, 1.0);
+        if self.lan_forward(LanControl::SetVolume((v * 100.0).round() as u8)) { return; }
         self.player.set_volume(v);
         self.state.volume = Some(v);
         self.emit(Effect::Volume(v));
@@ -2056,6 +2131,7 @@ impl Engine {
     }
 
     pub fn start_wave(&mut self, seeds: Vec<String>, name: String) {
+        if self.lan_start_wave(&seeds, &name) { return; }
         // Без сети пресет играет офлайн-волной по тем же сидам.
         if self.offline {
             self.start_offline_wave_with(seeds, format!("{name} · офлайн"));
@@ -2309,7 +2385,15 @@ impl Engine {
         });
     }
 
+    pub fn toggle_playing_like(&mut self) {
+        if self.lan_forward(LanControl::Like) { return; }
+        if let Some(track) = self.now.as_ref().map(|n| n.track.clone()) {
+            self.toggle_like(track);
+        }
+    }
+
     pub fn dislike_current(&mut self) {
+        if self.lan_forward(LanControl::Dislike) { return; }
         let Some(t) = self.now.as_ref().map(|n| n.track.clone()) else {
             return;
         };
@@ -2440,6 +2524,7 @@ impl Engine {
                     self.schedule_next();
                 }
             }
+            audio::Event::Drained if self.lan_active_device().is_some() => {}
             audio::Event::Drained => {
                 // Следующий трек ещё грузится — декодер подхватит его сам.
                 if self.next_loaded.is_some() {
@@ -2467,6 +2552,7 @@ impl Engine {
             audio::Event::SeekMiss(token, secs) => self.reload(token, secs),
             audio::Event::Swapped(token, result) => self.on_swapped(token, result),
             audio::Event::Error(token, e) => {
+                self.lan_track_failed(token);
                 let name = self.tokens.get(&token).map(|t| t.2.full_title()).unwrap_or_default();
                 tracing::warn!("{name}: {e}");
                 // Трек, с которого уже ушли, — молча.
@@ -2664,6 +2750,7 @@ impl Engine {
         }
         self.save_session();
         self.state.save(&self.paths);
+        self.stop_lan();
         self.player.stop();
     }
 

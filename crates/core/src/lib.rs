@@ -11,6 +11,7 @@ pub mod library;
 pub mod lyrics;
 pub mod offline;
 pub mod offline_wave;
+pub mod protocol;
 pub mod tinyml;
 pub mod ynison;
 pub mod ynison_pb;
