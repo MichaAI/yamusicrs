@@ -31,13 +31,14 @@ mod smart;
 mod yn;
 
 pub use lan::LanDevice;
-pub use smart::SmartReport;
+pub use smart::{BulkDownload, SmartReport};
 
 /// Ответы фоновых задач движка. Интерфейс получает их из канала, отданного в
 /// [`Engine::new`], и возвращает в [`Engine::on_msg`].
 pub enum Msg {
     /// Проход умного скачивания закончился.
     SmartDone(Result<SmartReport, String>),
+    BulkProgress { downloaded: usize, failed: usize },
     /// Скачивание плейлиста целиком кончилось: сколько скачано и сколько не вышло.
     BulkDone { ok: usize, failed: usize },
     Wheel(Result<Vec<api::WheelItem>, String>),
@@ -294,7 +295,7 @@ pub struct Engine {
     /// Умное скачивание: идёт проход, когда последний раз проверяли, когда спросить сервер.
     smart_running: bool,
     /// Идёт скачивание плейлиста целиком.
-    bulk_running: bool,
+    pub bulk_download: Option<BulkDownload>,
     smart_checked: Option<Instant>,
     smart: smart::SmartState,
     pub data_dir: std::path::PathBuf,
@@ -427,7 +428,7 @@ impl Engine {
             owave_tracks: HashMap::new(),
             owave_fetching: false,
             smart_running: false,
-            bulk_running: false,
+            bulk_download: None,
             smart_checked: None,
             smart: smart::SmartState::load(&data_dir),
             data_dir,
@@ -675,6 +676,12 @@ impl Engine {
         match msg {
             // Пока подключались, включили офлайн-режим — сеть не нужна.
             Msg::SmartDone(r) => self.on_smart_done(r),
+            Msg::BulkProgress { downloaded, failed } => {
+                if let Some(progress) = &mut self.bulk_download {
+                    progress.downloaded = downloaded;
+                    progress.failed = failed;
+                }
+            }
             Msg::BulkDone { ok, failed } => self.on_bulk_done(ok, failed),
             Msg::Authed(Ok(_)) if self.cfg.offline_mode => {}
             Msg::Authed(Ok((c, s, t))) => self.on_authed(c, s, t),

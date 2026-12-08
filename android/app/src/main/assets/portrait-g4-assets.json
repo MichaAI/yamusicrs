@@ -1,0 +1,18 @@
+{
+  "144-stem-g4.tflite": {
+    "bytes": 149248,
+    "sha256": "a70add3ab20de71ac6e03f440f8406aa06b632dc924bac7cd5f6eb3e93289591"
+  },
+  "512-backbone-rest-g4.tflite": {
+    "bytes": 11083840,
+    "sha256": "0939a6f9e0647f613f768bed7e285b06bcae2e4bdbf5d06a24ce4ec7276186aa"
+  },
+  "512-coarse-g4.tflite": {
+    "bytes": 9120240,
+    "sha256": "0f0669f59af1721949bb86e07d124477132c6d92c7b8d7d63ed37fb652726600"
+  },
+  "512-fine-g4.tflite": {
+    "bytes": 746480,
+    "sha256": "c30066b0275024ec43a1ad76e6d814c02525f2e023bc0fbe1d51f2f7d9fc0d71"
+  }
+}

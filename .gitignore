@@ -1,3 +1,26 @@
 /target
 /result*
 /.direnv
+
+# Downloaded model weights, checkpoints, and exported inference graphs
+*.gguf
+*.ggml
+*.safetensors
+*.onnx
+*.tflite
+*.bin
+*.pb
+*.model
+*.pt
+*.pth
+*.ckpt
+*.weights
+*.nemo
+*.litert
+*.h5
+
+# Local model packages and runtime dumps
+/models/
+*.hprof
+/core
+/core.*

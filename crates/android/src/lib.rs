@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -23,6 +23,7 @@ mod aaudio;
 #[cfg(target_os = "android")]
 mod logcat;
 mod pages;
+mod ultra;
 
 uniffi::setup_scaffolding!();
 
@@ -117,17 +118,50 @@ pub struct WavePreset {
     pub home: bool,
 }
 
-#[derive(uniffi::Record, Clone, PartialEq, Debug)]
+#[derive(uniffi::Record, Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     /// Начало строки, мс (для обычного текста — 0).
     pub time_ms: u64,
     pub text: String,
+    /// Word start times for local neural lyrics. Empty for ordinary LRC or plain lyrics.
+    pub word_times_ms: Vec<u64>,
+    #[serde(default)]
+    pub word_start_utf16: Vec<u32>,
 }
 
-#[derive(uniffi::Record, Clone, PartialEq, Debug)]
+#[derive(uniffi::Record, Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LyricsData {
     pub synced: bool,
     pub lines: Vec<LyricLine>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NeuralLyricsKind {
+    Sylla,
+    GigaAm,
+    UltraRecognition,
+    UltraAlignment,
+    EchoraAlignment,
+}
+
+impl NeuralLyricsKind {
+    const ALL: [Self; 5] = [Self::Sylla, Self::GigaAm, Self::UltraRecognition, Self::UltraAlignment, Self::EchoraAlignment];
+}
+
+#[derive(uniffi::Record)]
+pub struct UltraMetadata {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub genre: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct NeuralTrackResult {
+    pub id: String,
+    pub title: String,
+    pub artists: String,
+    pub kind: NeuralLyricsKind,
 }
 
 #[derive(uniffi::Enum, Clone, PartialEq, Debug)]
@@ -307,6 +341,18 @@ pub struct SettingsData {
     pub search_history: Vec<String>,
 }
 
+#[derive(uniffi::Record)]
+pub struct SyllaOutput {
+    pub logits: Vec<u8>,
+    pub error: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct GigaOutput {
+    pub lyrics: Option<LyricsData>,
+    pub error: Option<String>,
+}
+
 /// Кнопка в тосте.
 #[derive(uniffi::Enum, Clone, Copy, PartialEq, Debug)]
 pub enum ToastAction {
@@ -325,6 +371,15 @@ impl From<engine::ToastAction> for ToastAction {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CollectionDownload {
+    pub key: String,
+    pub title: String,
+    pub total: u64,
+    pub downloaded: u64,
+    pub failed: u64,
+}
+
 #[uniffi::export(with_foreign)]
 pub trait CoreListener: Send + Sync {
     fn on_state(&self, state: PlayerState);
@@ -335,6 +390,18 @@ pub trait CoreListener: Send + Sync {
     fn on_wheel(&self, presets: Vec<WavePreset>);
     /// Текст играющего трека `track_id`; `None` — текста нет.
     fn on_lyrics(&self, track_id: String, lyrics: Option<LyricsData>);
+    /// Предзагруженный текст следующего трека; Kotlin хранит его до переключения.
+    fn on_prepared_lyrics(&self, track_id: String, lyrics: Option<LyricsData>);
+    fn run_sylla(&self, model_dir: String, features: Vec<u8>) -> SyllaOutput;
+    fn run_giga(&self, audio_path: String, use_tpu: bool) -> GigaOutput;
+    fn run_echora(&self, audio_path: String, reference: LyricsData) -> GigaOutput;
+    fn run_ultra(&self, audio_path: String, metadata: UltraMetadata, reference: Option<LyricsData>, align: bool) -> GigaOutput;
+    fn on_giga_progress(&self, progress: Option<u32>);
+    fn on_sylla_progress(&self, progress: Option<u32>);
+    fn on_ultra_progress(&self, progress: Option<u32>);
+    fn on_neural_lyrics_results(&self, track_id: String, kinds: Vec<NeuralLyricsKind>);
+    fn on_neural_track_catalog(&self, request: u64, results: Vec<NeuralTrackResult>);
+    fn on_neural_track_preview(&self, request: u64, result: Option<LyricsData>);
     /// Ответ на `open_*`, `search`, `releases`, `chart` — по id, который они вернули.
     fn on_page(&self, id: u64, page: Page);
     /// Свои плейлисты и «Настроили для вас».
@@ -346,6 +413,7 @@ pub trait CoreListener: Send + Sync {
     fn on_artist_photo(&self, id: String, photo: Option<String>);
     /// id всех скачанных треков — при каждом изменении библиотеки.
     fn on_downloaded(&self, ids: Vec<String>);
+    fn on_bulk_download(&self, progress: Option<CollectionDownload>);
     /// Трек экспортирован во временный файл `path`: перенести в общую «Музыку» под именем `name`.
     fn on_exported(&self, path: String, name: String);
 }
@@ -374,7 +442,7 @@ enum Cmd {
     PlayFrom(Source, u32),
     EnqueueFrom(Source, u32, bool),
     LikeFrom(Source, u32),
-    DownloadFrom(Source),
+    DownloadFrom(Source, String),
     RedownloadModel,
     Quality(String),
     Normalize(bool),
@@ -431,6 +499,15 @@ enum Cmd {
     Presave(String, String, bool),
     /// Экспорт трека источника в формате (`flac`, `mp3`, `aac`, `small`, `wav`).
     Export(Source, u32, String),
+    AlignLyrics(String, bool, bool),
+    TranscribeLyrics(Source, u32, bool),
+    RunUltra(Source, u32, bool),
+    RunEchora(Source, u32),
+    PreferEchora(bool),
+    DeleteNeuralLyrics(String, Vec<NeuralLyricsKind>),
+    NeuralLyricsResults(String),
+    NeuralTrackCatalog(u64, Vec<NeuralLyricsKind>),
+    NeuralTrackPreview(u64, String, NeuralLyricsKind),
     Shutdown,
 }
 
@@ -438,6 +515,7 @@ enum Cmd {
 pub struct Core {
     tx: UnboundedSender<Cmd>,
     next_page: AtomicU64,
+    sylla_auto: Arc<AtomicBool>,
 }
 
 #[uniffi::export]
@@ -461,6 +539,8 @@ impl Core {
         init_logging();
         let (tx, rx) = unbounded_channel();
         let files = PathBuf::from(files_dir);
+        let sylla_auto = Arc::new(AtomicBool::new(false));
+        let auto = sylla_auto.clone();
         let paths = Paths {
             config_file: files.join("config.toml"),
             token_file: files.join("token.json"),
@@ -477,7 +557,7 @@ impl Core {
                     .enable_all()
                     .build()
                     .expect("tokio");
-                rt.block_on(run(paths, music, device_name, rx, listener));
+                rt.block_on(run(paths, music, device_name, rx, listener, auto));
                 // Фоновые задачи (загрузки, Ynison) не держат выход.
                 rt.shutdown_timeout(Duration::from_millis(200));
             })
@@ -485,6 +565,7 @@ impl Core {
         Arc::new(Self {
             tx,
             next_page: AtomicU64::new(1),
+            sylla_auto,
         })
     }
 
@@ -631,8 +712,8 @@ impl Core {
     }
 
     /// Скачать все треки списка (плейлист, альбом, «Мне нравится») в библиотеку.
-    pub fn download_from(&self, source: Source) {
-        self.send(Cmd::DownloadFrom(source));
+    pub fn download_from(&self, source: Source, key: String) {
+        self.send(Cmd::DownloadFrom(source, key));
     }
 
     pub fn like_from(&self, source: Source, index: u32) {
@@ -941,6 +1022,58 @@ impl Core {
         tracing::info!("{text}");
     }
 
+    pub fn set_sylla_auto(&self, enabled: bool) {
+        self.sylla_auto.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn transcribe_lyrics(&self, source: Source, index: u32, use_tpu: bool) {
+        self.send(Cmd::TranscribeLyrics(source, index, use_tpu));
+    }
+
+    pub fn run_parakeet_ultra(&self, source: Source, index: u32, align: bool) {
+        self.send(Cmd::RunUltra(source, index, align));
+    }
+
+    pub fn prefer_echora_kara(&self, enabled: bool) {
+        self.send(Cmd::PreferEchora(enabled));
+    }
+
+    pub fn run_echora_kara(&self, source: Source, index: u32) {
+        self.send(Cmd::RunEchora(source, index));
+    }
+
+    pub fn delete_neural_lyrics(&self, track_id: String, kind: NeuralLyricsKind) {
+        self.send(Cmd::DeleteNeuralLyrics(track_id, vec![kind]));
+    }
+
+    pub fn delete_all_neural_lyrics(&self, track_id: String) {
+        self.send(Cmd::DeleteNeuralLyrics(track_id, NeuralLyricsKind::ALL.to_vec()));
+    }
+
+    pub fn request_neural_lyrics_results(&self, track_id: String) {
+        self.send(Cmd::NeuralLyricsResults(track_id));
+    }
+
+    pub fn neural_track_catalog(&self, kinds: Vec<NeuralLyricsKind>) -> u64 {
+        let request = self.next_page.fetch_add(1, Ordering::Relaxed);
+        self.send(Cmd::NeuralTrackCatalog(request, kinds));
+        request
+    }
+
+    pub fn neural_track_preview(&self, id: String, kind: NeuralLyricsKind) -> u64 {
+        let request = self.next_page.fetch_add(1, Ordering::Relaxed);
+        self.send(Cmd::NeuralTrackPreview(request, id, kind));
+        request
+    }
+
+    pub fn align_lyrics(&self, track_id: String) {
+        self.send(Cmd::AlignLyrics(track_id, false, false));
+    }
+
+    pub fn auto_align_lyrics(&self, track_id: String, precompute_only: bool) {
+        self.send(Cmd::AlignLyrics(track_id, true, precompute_only));
+    }
+
     /// Сохранить сессию и остановить звук (приложение закрывается).
     pub fn shutdown(&self) {
         self.send(Cmd::Shutdown);
@@ -989,7 +1122,14 @@ fn output() -> yamusic_core::audio::OutputFactory {
 
 static SHARED: std::sync::OnceLock<Arc<yamusic_core::audio::Shared>> = std::sync::OnceLock::new();
 
-async fn run(paths: Paths, music: PathBuf, device_name: String, mut rx: UnboundedReceiver<Cmd>, listener: Arc<dyn CoreListener>) {
+async fn run(
+    paths: Paths,
+    music: PathBuf,
+    device_name: String,
+    mut rx: UnboundedReceiver<Cmd>,
+    listener: Arc<dyn CoreListener>,
+    sylla_auto: Arc<AtomicBool>,
+) {
     let mut cfg = Config::load(&paths);
     cfg.library_dir = music;
     // На телефоне Ynison — только по явному включению в настройках (рядом и так официальное
@@ -1009,6 +1149,7 @@ async fn run(paths: Paths, music: PathBuf, device_name: String, mut rx: Unbounde
             return;
         }
     };
+    let sylla = Arc::new(LocalLyrics::new(engine.paths.index_file.parent().unwrap_or(&engine.paths.index_file)));
     let shared = engine.player.shared();
     let _ = SHARED.set(shared);
     engine.yn_kind = "ANDROID";
@@ -1045,6 +1186,77 @@ async fn run(paths: Paths, music: PathBuf, device_name: String, mut rx: Unbounde
                     let t = source_tracks(&engine, &pages, &src).and_then(|(_, v)| v.get(i as usize).cloned());
                     if let (Some(t), Some(fmt)) = (t, yamusic_core::export::Format::parse(&fmt)) {
                         engine.export(t, fmt, export_dir.clone());
+                    }
+                }
+                Some(Cmd::TranscribeLyrics(source, index, use_tpu)) => {
+                    let track = source_tracks(&engine, &pages, &source)
+                        .and_then(|(_, tracks)| tracks.get(index as usize)).cloned();
+                    if let Some(track) = track {
+                        start_manual_transcription(&engine, track, listener.clone(), sylla.clone(), use_tpu);
+                    }
+                }
+                Some(Cmd::RunUltra(source, index, align)) => {
+                    if let Some(track) = source_tracks(&engine, &pages, &source)
+                        .and_then(|(_, tracks)| tracks.get(index as usize)).cloned()
+                    {
+                        start_model_analysis(&engine, track, listener.clone(), sylla.clone(), align, false);
+                    }
+                }
+                Some(Cmd::PreferEchora(enabled)) => {
+                    sylla.prefer_echora.store(enabled, Ordering::Relaxed);
+                }
+                Some(Cmd::RunEchora(source, index)) => {
+                    if let Some(track) = source_tracks(&engine, &pages, &source)
+                        .and_then(|(_, tracks)| tracks.get(index as usize)).cloned()
+                    {
+                        start_model_analysis(&engine, track, listener.clone(), sylla.clone(), true, true);
+                    } else {
+                        listener.on_toast("Не удалось найти трек для Echora Kara".into(), true, None);
+                    }
+                }
+                Some(Cmd::NeuralLyricsResults(id)) => {
+                    let (store, listener) = (sylla.clone(), listener.clone());
+                    tokio::spawn(async move {
+                        store.report_results(&id, neural_track_id(&id), listener.as_ref()).await;
+                    });
+                }
+                Some(Cmd::DeleteNeuralLyrics(id, kinds)) => {
+                    let cache_id = neural_track_id(&id).to_owned();
+                    let track = engine.now.as_ref().filter(|n| neural_track_id(&n.track.id) == cache_id)
+                        .map(|n| n.track.clone());
+                    if let Some(track) = track {
+                        start_lyrics_load(&engine, track, listener.clone(), sylla.clone(), false, false, false, Some(kinds));
+                    } else {
+                        let (store, listener) = (sylla.clone(), listener.clone());
+                        tokio::spawn(async move {
+                            store.delete_and_report(&id, &cache_id, &kinds, listener.as_ref()).await;
+                        });
+                    }
+                }
+                Some(Cmd::NeuralTrackCatalog(request, kinds)) => {
+                    let (store, listener, client) = (sylla.clone(), listener.clone(), engine.client());
+                    let names = engine.queue.items.iter().chain(engine.now.iter().map(|n| &n.track))
+                        .map(|t| (neural_track_id(&t.id).to_owned(), TrackItem::from(t)))
+                        .collect();
+                    tokio::spawn(async move {
+                        store.catalog(request, kinds, names, client, listener.as_ref()).await;
+                    });
+                }
+                Some(Cmd::NeuralTrackPreview(request, id, kind)) => {
+                    let (store, listener) = (sylla.clone(), listener.clone());
+                    tokio::spawn(async move {
+                        let id = neural_track_id(&id);
+                        let result = store.load_kind(id, kind).await;
+                        listener.on_neural_track_preview(request, result);
+                    });
+                }
+                Some(Cmd::AlignLyrics(id, auto, precompute)) => {
+                    let track = engine.queue.items.iter().find(|t| t.id == id).cloned()
+                        .or_else(|| engine.now.as_ref().filter(|n| n.track.id == id).map(|n| n.track.clone()));
+                    if let Some(track) = track {
+                        start_lyrics_load(&engine, track, listener.clone(), sylla.clone(), auto, !auto, precompute, None);
+                    } else {
+                        listener.on_toast("Не удалось найти текущий трек для разметки".into(), true, None);
                     }
                 }
                 Some(c) => command(&mut engine, &mut pages, &ptx, c),
@@ -1085,7 +1297,15 @@ async fn run(paths: Paths, music: PathBuf, device_name: String, mut rx: Unbounde
                 }
                 Effect::TrackStarted { track, .. } => {
                     load_artist(&engine, &track, &mut artist_cache, listener.clone());
-                    load_lyrics(&engine, track, listener.clone());
+                    let auto = sylla_auto.load(Ordering::Relaxed);
+                    start_lyrics_load(&engine, track.clone(), listener.clone(), sylla.clone(), auto, false, false, None);
+                    if auto {
+                        if let Some(pos) = engine.queue.pos {
+                            if let Some(next) = engine.queue.items.get(pos + 1).cloned() {
+                                start_lyrics_load(&engine, next, listener.clone(), sylla.clone(), true, false, true, None);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1149,33 +1369,664 @@ fn load_artist(
     });
 }
 
-/// Текст зазвучавшего трека — в фоне; ответ уходит в Kotlin сам.
-fn load_lyrics(e: &Engine, t: Track, l: Arc<dyn CoreListener>) {
-    let (sync, text) = (t.has_sync_lyrics(), t.has_text_lyrics());
-    if !sync && !text {
-        return l.on_lyrics(t.id, None);
+struct LocalLyrics {
+    models: PathBuf,
+    results: PathBuf,
+    giga_tpu_results: PathBuf,
+    giga_cpu_results: PathBuf,
+    giga_legacy_results: PathBuf,
+    ultra_recognition: PathBuf,
+    ultra_alignment: PathBuf,
+    echora_alignment: PathBuf,
+    prefer_echora: AtomicBool,
+    giga_running: AtomicBool,
+    ultra_running: AtomicBool,
+    pending: parking_lot::Mutex<std::collections::HashSet<String>>,
+    inference: tokio::sync::Mutex<()>,
+}
+
+fn neural_track_id(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(track, _)| track)
+}
+
+impl LocalLyrics {
+    fn new(files: &std::path::Path) -> Self {
+        Self {
+            models: files.join("models/sylla-600m-litert-g4"),
+            results: files.join("sylla-alignments"),
+            giga_tpu_results: files.join("giga-transcripts-tpu"),
+            giga_cpu_results: files.join("giga-transcripts-cpu"),
+            giga_legacy_results: files.join("giga-transcripts"),
+            ultra_recognition: files.join("ultra-transcripts"),
+            ultra_alignment: files.join("ultra-alignments"),
+            echora_alignment: files.join("echora-alignments"),
+            prefer_echora: AtomicBool::new(false),
+            giga_running: AtomicBool::new(false),
+            ultra_running: AtomicBool::new(false),
+            pending: Default::default(),
+            inference: Default::default(),
+        }
     }
-    let (client, file) = (e.client.clone(), e.library.file(&t.id));
+
+    fn result_path(dir: &std::path::Path, track_id: &str) -> PathBuf {
+        let id: String = track_id.bytes().map(|byte| format!("{byte:02x}")).collect();
+        dir.join(format!("{id}.json"))
+    }
+
+    fn directories(&self, kind: NeuralLyricsKind) -> Vec<&std::path::Path> {
+        match kind {
+            NeuralLyricsKind::Sylla => vec![&self.results],
+            NeuralLyricsKind::GigaAm => vec![&self.giga_tpu_results, &self.giga_cpu_results, &self.giga_legacy_results],
+            NeuralLyricsKind::UltraRecognition => vec![&self.ultra_recognition],
+            NeuralLyricsKind::UltraAlignment => vec![&self.ultra_alignment],
+            NeuralLyricsKind::EchoraAlignment => vec![&self.echora_alignment],
+        }
+    }
+
+    async fn result_ids(&self, kind: NeuralLyricsKind) -> std::collections::BTreeSet<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for directory in self.directories(kind) {
+            let Ok(mut entries) = tokio::fs::read_dir(directory).await else { continue };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name();
+                let Some(hex) = name.to_str().and_then(|name| name.strip_suffix(".json")) else { continue };
+                if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let bytes = (0..hex.len()).step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i+2], 16))
+                    .collect::<Result<Vec<_>, _>>();
+                if let Some(id) = bytes.ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
+                    ids.insert(id);
+                }
+            }
+        }
+        ids
+    }
+
+    async fn catalog(
+        &self,
+        request: u64,
+        kinds: Vec<NeuralLyricsKind>,
+        mut names: std::collections::HashMap<String, TrackItem>,
+        client: Option<api::Client>,
+        listener: &dyn CoreListener,
+    ) {
+        let mut results = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for kind in kinds {
+            for id in self.result_ids(kind).await {
+                ids.insert(id.clone());
+                results.push((id, kind));
+            }
+        }
+        let make_rows = |names: &std::collections::HashMap<String, TrackItem>| {
+            results.iter().map(|(id, kind)| {
+                let (title, artists) = names.get(id).map(|track| (track.title.clone(), track.artists.clone()))
+                    .unwrap_or_else(|| (format!("Трек {id}"), String::new()));
+                NeuralTrackResult { id: id.clone(), title, artists, kind: *kind }
+            }).collect()
+        };
+        listener.on_neural_track_catalog(request, make_rows(&names));
+        let missing: Vec<_> = ids.iter().filter(|id| !names.contains_key(*id)).cloned().collect();
+        if !missing.is_empty()
+            && let Some(client) = client
+            && let Ok(tracks) = client.tracks(&missing).await
+        {
+            names.extend(tracks.iter().map(|t| (neural_track_id(&t.id).to_owned(), TrackItem::from(t))));
+            listener.on_neural_track_catalog(request, make_rows(&names));
+        }
+    }
+
+    async fn load(&self, track_id: &str) -> Option<LyricsData> {
+        Self::read_result(&self.results, track_id).await
+    }
+
+    async fn load_giga(&self, track_id: &str) -> Option<LyricsData> {
+        self.load_kind(track_id, NeuralLyricsKind::GigaAm).await
+    }
+
+    async fn load_kind(&self, track_id: &str, kind: NeuralLyricsKind) -> Option<LyricsData> {
+        for directory in self.directories(kind) {
+            if let Some(result) = Self::read_result(directory, track_id).await {
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    async fn read_result(dir: &std::path::Path, track_id: &str) -> Option<LyricsData> {
+        let bytes = tokio::fs::read(Self::result_path(dir, track_id)).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn save(&self, track_id: &str, lyrics: &LyricsData) -> color_eyre::Result<()> {
+        Self::write_result(&self.results, track_id, lyrics).await
+    }
+
+    async fn write_result(dir: &std::path::Path, track_id: &str, lyrics: &LyricsData) -> color_eyre::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        tokio::fs::create_dir_all(dir).await?;
+        let path = Self::result_path(dir, track_id);
+        let temp = path.with_extension("tmp");
+        let mut file = tokio::fs::File::create(&temp).await?;
+        file.write_all(&serde_json::to_vec(lyrics)?).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(temp, path).await?;
+        Ok(())
+    }
+
+    async fn report_results(&self, track_id: &str, cache_id: &str, listener: &dyn CoreListener) {
+        let mut results = Vec::new();
+        for kind in NeuralLyricsKind::ALL {
+            for directory in self.directories(kind) {
+                if tokio::fs::try_exists(Self::result_path(directory, cache_id)).await.unwrap_or(false) {
+                    results.push(kind);
+                    break;
+                }
+            }
+        }
+        listener.on_neural_lyrics_results(track_id.to_owned(), results);
+    }
+
+    async fn delete(&self, id: &str, kinds: &[NeuralLyricsKind]) -> std::io::Result<()> {
+        let mut failure = None;
+        for directory in kinds.iter().flat_map(|&kind| self.directories(kind)) {
+            let path = Self::result_path(directory, id);
+            if let Err(error) = tokio::fs::remove_file(path).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn delete_and_report(&self, track_id: &str, cache_id: &str, kinds: &[NeuralLyricsKind], listener: &dyn CoreListener) {
+        let _slot = self.inference.lock().await;
+        let result = self.delete(cache_id, kinds).await;
+        listener.on_prepared_lyrics(track_id.to_owned(), None);
+        self.report_results(track_id, cache_id, listener).await;
+        match result {
+            Ok(()) => listener.on_toast("Локальные результаты удалены".into(), false, None),
+            Err(error) => listener.on_toast(format!("Не удалось удалить все выбранные результаты: {error}"), true, None),
+        }
+    }
+
+    async fn model_dir(&self) -> Option<PathBuf> {
+        let revision = tokio::fs::read_to_string(self.models.join("active"))
+            .await
+            .ok()?;
+        let revision = revision.trim();
+        if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let dir = self.models.join(revision);
+        tokio::fs::metadata(dir.join("manifest.json")).await.ok()?;
+        Some(dir)
+    }
+}
+
+fn start_lyrics_load(
+    e: &Engine,
+    t: Track,
+    l: Arc<dyn CoreListener>,
+    sylla: Arc<LocalLyrics>,
+    auto_alignment: bool,
+    force_alignment: bool,
+    precompute_only: bool,
+    delete: Option<Vec<NeuralLyricsKind>>,
+) {
+    let (client, file, fetcher) = (e.client.clone(), e.library.file(&t.id), e.fetcher.clone());
+    let cache_id = t.id.split(':').next().unwrap_or(&t.id).to_owned();
     tokio::spawn(async move {
-        let (lyrics, _) = yamusic_core::lyrics::load(client, file, t.id.clone(), sync).await;
-        let data = lyrics.map(|l| match l {
-            yamusic_core::lyrics::Lyrics::Synced(v) => LyricsData {
-                synced: true,
-                lines: v
-                    .into_iter()
-                    .map(|x| LyricLine {
-                        time_ms: (x.at * 1000.0) as u64,
-                        text: x.text,
-                    })
-                    .collect(),
-            },
-            yamusic_core::lyrics::Lyrics::Plain(v) => LyricsData {
-                synced: false,
-                lines: v.into_iter().map(|text| LyricLine { time_ms: 0, text }).collect(),
-            },
-        });
-        l.on_lyrics(t.id, data);
+        if let Some(kinds) = delete {
+            sylla.delete_and_report(&t.id, &cache_id, &kinds, l.as_ref()).await;
+        } else {
+            sylla.report_results(&t.id, &cache_id, l.as_ref()).await;
+        }
+        let alignment_kind = if force_alignment { NeuralLyricsKind::Sylla } else { NeuralLyricsKind::UltraAlignment };
+        let prefer_echora = !force_alignment && sylla.prefer_echora.load(Ordering::Relaxed);
+        let mut saved_alignment = if prefer_echora {
+            sylla.load_kind(&cache_id, NeuralLyricsKind::EchoraAlignment).await
+        } else {
+            None
+        };
+        if saved_alignment.is_none() {
+            saved_alignment = sylla.load_kind(&cache_id, alignment_kind).await;
+        }
+        if !force_alignment && saved_alignment.is_none() {
+            saved_alignment = sylla.load(&cache_id).await;
+            if saved_alignment.is_none() && !prefer_echora {
+                saved_alignment = sylla.load_kind(&cache_id, NeuralLyricsKind::EchoraAlignment).await;
+            }
+        }
+        if !t.preview
+            && let Some(saved) = saved_alignment
+        {
+            l.on_prepared_lyrics(t.id, Some(saved));
+            if force_alignment {
+                l.on_toast("Загружена сохранённая разметка".into(), false, None);
+            }
+            return;
+        }
+
+        let sync = t.has_sync_lyrics();
+        let data = if sync || t.has_text_lyrics() {
+            let (lyrics, _) =
+                yamusic_core::lyrics::load(client, file.clone(), t.id.clone(), sync).await;
+            lyrics.map(|lyrics| match lyrics {
+                yamusic_core::lyrics::Lyrics::Synced(lines) => LyricsData {
+                    synced: true,
+                    lines: lines
+                        .into_iter()
+                        .map(|line| LyricLine {
+                            time_ms: (line.at * 1000.0) as u64,
+                            text: line.text,
+                            word_times_ms: Vec::new(),
+                            word_start_utf16: Vec::new(),
+                        })
+                        .collect(),
+                },
+                yamusic_core::lyrics::Lyrics::Plain(lines) => LyricsData {
+                    synced: false,
+                    lines: lines
+                        .into_iter()
+                        .map(|text| LyricLine {
+                            time_ms: 0,
+                            text,
+                            word_times_ms: Vec::new(),
+                            word_start_utf16: Vec::new(),
+                        })
+                        .collect(),
+                },
+            })
+        } else {
+            None
+        };
+        if !force_alignment && !t.preview && !data.as_ref().is_some_and(|lyrics| lyrics.synced) {
+            let mut recognized = sylla.load_kind(&cache_id, NeuralLyricsKind::UltraRecognition).await;
+            if recognized.is_none() {
+                recognized = sylla.load_giga(&cache_id).await;
+            }
+            if let Some(saved) = recognized {
+                l.on_prepared_lyrics(t.id, Some(saved));
+                return;
+            }
+        }
+        if !precompute_only {
+            l.on_lyrics(t.id.clone(), data.clone());
+        }
+        let Some(data) = data.filter(|lyrics| !lyrics.synced) else {
+            if force_alignment {
+                l.on_toast("Для разметки нужен обычный текст песни".into(), true, None);
+            }
+            return;
+        };
+        if !force_alignment && !auto_alignment {
+            return;
+        }
+        if t.preview {
+            if force_alignment {
+                l.on_toast("Для разметки нужен полный трек".into(), true, None);
+            }
+            return;
+        }
+        let Some(model_dir) = sylla.model_dir().await else {
+            if force_alignment {
+                l.on_toast("Загрузите модель Sylla в настройках".into(), true, None);
+            }
+            return;
+        };
+        if !sylla.pending.lock().insert(cache_id.clone()) {
+            if force_alignment {
+                l.on_toast("Разметка этого трека уже запущена".into(), false, None);
+            }
+            return;
+        }
+
+        let result = async {
+            // Keep only one decode and AOT chain in flight. Playback uses a separate decoder.
+            let _slot = sylla.inference.lock().await;
+            if let Some(saved) = sylla.load(&cache_id).await {
+                l.on_prepared_lyrics(t.id.clone(), Some(saved));
+                return Ok(());
+            }
+            if force_alignment {
+                l.on_toast("Размечаю текст по вокалу…".into(), false, None);
+            }
+            l.on_sylla_progress(Some(0));
+            let computation = async {
+                let source = if let Some(path) = file.filter(|path| path.is_file()) {
+                    yamusic_core::audio::Source::File(path)
+                } else if let Some(fetcher) = fetcher {
+                    fetcher.open(&t).await?.0
+                } else {
+                    color_eyre::eyre::bail!("Трек недоступен без сети");
+                };
+                let listener = l.clone();
+                run_background_analysis(move || {
+                    align_track(source, &model_dir, data, listener.as_ref())
+                })
+                .await
+            }.await;
+            l.on_sylla_progress(None);
+            let aligned = computation?;
+            if let Err(error) = sylla.save(&cache_id, &aligned).await {
+                tracing::warn!("Sylla save {}: {error:#}", t.id);
+                l.on_toast("Не удалось сохранить локальную разметку".into(), true, None);
+            } else if force_alignment {
+                l.on_toast("Таймкоды сохранены на устройстве".into(), false, None);
+            }
+            sylla.report_results(&t.id, &cache_id, l.as_ref()).await;
+            l.on_prepared_lyrics(t.id.clone(), Some(aligned));
+            Ok::<_, color_eyre::Report>(())
+        }
+        .await;
+        sylla.pending.lock().remove(&cache_id);
+        if let Err(error) = result {
+            tracing::warn!("Sylla alignment {}: {error:#}", t.id);
+            if force_alignment {
+                l.on_toast(format!("Не удалось разметить текст: {error}"), true, None);
+            }
+        }
     });
+}
+
+fn start_manual_transcription(
+    e: &Engine, track: Track, listener: Arc<dyn CoreListener>, lyrics: Arc<LocalLyrics>, use_tpu: bool,
+) {
+    if track.preview {
+        listener.on_toast("Для распознавания нужен полный трек".into(), true, None);
+        return;
+    }
+    if lyrics.giga_running.swap(true, Ordering::AcqRel) {
+        listener.on_toast("GigaAM уже распознаёт трек".into(), false, None);
+        return;
+    }
+    listener.on_giga_progress(Some(0));
+    let local = e.library.file(&track.id);
+    let fetcher = e.fetcher.clone();
+    let scratch = e.paths.cache_dir.join("gigaam-pcm.f32");
+    tokio::spawn(async move {
+        let id = track.id.split(':').next().unwrap_or(&track.id);
+        let directory = if use_tpu { &lyrics.giga_tpu_results } else { &lyrics.giga_cpu_results };
+        if let Some(saved) = LocalLyrics::read_result(directory, id).await {
+            lyrics.report_results(&track.id, id, listener.as_ref()).await;
+            listener.on_prepared_lyrics(track.id, Some(saved));
+            listener.on_toast("Загружен сохранённый результат GigaAM".into(), false, None);
+            listener.on_giga_progress(None);
+            lyrics.giga_running.store(false, Ordering::Release);
+            return;
+        }
+        listener.on_toast("Распознаю текст с GigaAM…".into(), false, None);
+        let result = async {
+            let _slot = lyrics.inference.lock().await;
+            let source = if let Some(file) = local.filter(|file| file.is_file()) {
+                yamusic_core::audio::Source::File(file)
+            } else if let Some(fetcher) = fetcher {
+                fetcher.open(&track).await?.0
+            } else {
+                color_eyre::eyre::bail!("Трек недоступен без сети");
+            };
+            let callback = listener.clone();
+            let text = run_background_analysis(move || {
+                let result = transcribe_track(source, &scratch, callback.as_ref(), use_tpu);
+                let _ = std::fs::remove_file(scratch);
+                result
+            }).await?;
+            LocalLyrics::write_result(directory, id, &text).await?;
+            lyrics.report_results(&track.id, id, listener.as_ref()).await;
+            listener.on_prepared_lyrics(track.id.clone(), Some(text));
+            Ok::<_, color_eyre::Report>(())
+        }.await;
+        listener.on_giga_progress(None);
+        lyrics.giga_running.store(false, Ordering::Release);
+        match result {
+            Ok(()) => listener.on_toast("Распознанный текст сохранён".into(), false, None),
+            Err(error) => {
+                tracing::warn!("GigaAM {}: {error:#}", track.id);
+                listener.on_toast(format!("Не удалось распознать текст: {error}"), true, None);
+            }
+        }
+    });
+}
+
+fn start_model_analysis(
+    e: &Engine, track: Track, listener: Arc<dyn CoreListener>, store: Arc<LocalLyrics>,
+    align: bool, echora: bool,
+) {
+    let model = if echora { "Echora Kara" } else { "Parakeet Ultra" };
+    if track.preview {
+        listener.on_toast(format!("Для {model} нужен полный трек"), true, None);
+        return;
+    }
+    if store.ultra_running.swap(true, Ordering::AcqRel) {
+        listener.on_toast("Уже выполняется анализ трека".into(), false, None);
+        return;
+    }
+    listener.on_ultra_progress(Some(0));
+    let (client, local, fetcher) = (e.client.clone(), e.library.file(&track.id), e.fetcher.clone());
+    let scratch = e.paths.cache_dir.join("ultra-pcm.f32");
+    tokio::spawn(async move {
+        let id = neural_track_id(&track.id);
+        let directory = if echora { &store.echora_alignment } else if align { &store.ultra_alignment } else { &store.ultra_recognition };
+        let result = async {
+            let _slot = store.inference.lock().await;
+            if let Some(saved) = LocalLyrics::read_result(directory, id).await {
+                return Ok(saved);
+            }
+            let reference = if track.has_sync_lyrics() || track.has_text_lyrics() {
+                let (lyrics, _) = yamusic_core::lyrics::load(
+                    client, local.clone(), track.id.clone(), track.has_sync_lyrics(),
+                ).await;
+                lyrics.map(|lyrics| {
+                    use yamusic_core::lyrics::Lyrics;
+                    let lines: Vec<String> = match lyrics {
+                        Lyrics::Plain(lines) => lines,
+                        Lyrics::Synced(lines) => lines.into_iter().map(|line| line.text).collect(),
+                    };
+                    LyricsData { synced: false, lines: lines.into_iter().map(|text| LyricLine {
+                        time_ms: 0, text, word_times_ms: Vec::new(), word_start_utf16: Vec::new(),
+                    }).collect() }
+                })
+            } else {
+                None
+            };
+            color_eyre::eyre::ensure!(!align || reference.as_ref().is_some_and(|r| !r.lines.is_empty()),
+                "Для разметки нужен текст песни");
+            let metadata = UltraMetadata {
+                title: track.title.clone(),
+                artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+                album: track.album().map(|a| a.title.clone()).unwrap_or_default(),
+                genre: track.album().and_then(|a| a.genre.clone()).unwrap_or_default(),
+            };
+            let source = if let Some(path) = local.filter(|path| path.is_file()) {
+                yamusic_core::audio::Source::File(path)
+            } else if let Some(fetcher) = fetcher {
+                fetcher.open(&track).await?.0
+            } else {
+                color_eyre::eyre::bail!("Трек недоступен без сети");
+            };
+            let callback = listener.clone();
+            let lyrics = run_background_analysis(move || {
+                let result = (|| {
+                    write_model_pcm(source, &scratch)?;
+                    let audio_path = scratch.to_string_lossy().into_owned();
+                    let result = if echora {
+                        let reference = reference.ok_or_else(|| color_eyre::eyre::eyre!("Для разметки нужен текст песни"))?;
+                        callback.run_echora(audio_path, reference)
+                    } else {
+                        callback.run_ultra(audio_path, metadata, reference, align)
+                    };
+                    if let Some(error) = result.error {
+                        color_eyre::eyre::bail!(error);
+                    }
+                    result.lyrics.ok_or_else(|| color_eyre::eyre::eyre!("{model} не вернул результат"))
+                })();
+                let _ = std::fs::remove_file(scratch);
+                result
+            }).await?;
+            LocalLyrics::write_result(directory, id, &lyrics).await?;
+            Ok::<_, color_eyre::Report>(lyrics)
+        }.await;
+        listener.on_ultra_progress(None);
+        store.ultra_running.store(false, Ordering::Release);
+        match result {
+            Ok(lyrics) => {
+                store.report_results(&track.id, id, listener.as_ref()).await;
+                listener.on_prepared_lyrics(track.id, Some(lyrics));
+                listener.on_toast(format!("Результат {model} сохранён"), false, None);
+            }
+            Err(error) => listener.on_toast(format!("{model}: {error}"), true, None),
+        }
+    });
+}
+
+// A dedicated thread keeps a changed nice value out of Tokio's reused blocking pool.
+async fn run_background_analysis<T: Send + 'static>(
+    work: impl FnOnce() -> color_eyre::Result<T> + Send + 'static,
+) -> color_eyre::Result<T> {
+    let (result, complete) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("lyrics-analysis".into()).spawn(move || {
+        #[cfg(target_os = "android")]
+        yamusic_core::audio::background_work_priority();
+        let _ = result.send(work());
+    })?;
+    complete.await.map_err(|_| color_eyre::eyre::eyre!("Поток анализа завершился без результата"))?
+}
+
+fn transcribe_track(
+    source: yamusic_core::audio::Source, scratch: &std::path::Path, listener: &dyn CoreListener, use_tpu: bool,
+) -> color_eyre::Result<LyricsData> {
+    write_model_pcm(source, scratch)?;
+    let output = listener.run_giga(scratch.to_string_lossy().into_owned(), use_tpu);
+    if let Some(message) = output.error {
+        color_eyre::eyre::bail!("{message}");
+    }
+    output.lyrics.ok_or_else(|| color_eyre::eyre::eyre!("На треке не распознан текст"))
+}
+
+fn write_model_pcm(source: yamusic_core::audio::Source, scratch: &std::path::Path) -> color_eyre::Result<()> {
+    use std::io::Write;
+    let wave = yamusic_core::sylla::decode_mono_16k(source)?;
+    if let Some(parent) = scratch.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut pcm = std::io::BufWriter::new(std::fs::File::create(scratch)?);
+    for value in wave {
+        pcm.write_all(&value.to_le_bytes())?;
+    }
+    pcm.flush()?;
+    Ok(())
+}
+
+fn align_track(
+    source: yamusic_core::audio::Source,
+    model_dir: &std::path::Path,
+    mut lyrics: LyricsData,
+    listener: &dyn CoreListener,
+) -> color_eyre::Result<LyricsData> {
+    use yamusic_core::sylla::{LOGITS_WIDTH, WINDOW_FRAMES, align_lines, extract_features};
+    let vocab = serde_json::from_slice(&std::fs::read(model_dir.join("vocab.json"))?)?;
+    let windows = extract_features(source)?;
+    let keeps: Vec<_> = windows
+        .iter()
+        .map(|window| (window.keep_from, window.keep_to))
+        .collect();
+    let features = windows
+        .into_iter()
+        .flat_map(|window| window.values.into_iter().flat_map(f32::to_le_bytes))
+        .collect();
+    let output = listener.run_sylla(model_dir.to_string_lossy().into_owned(), features);
+    if let Some(error) = output.error {
+        color_eyre::eyre::bail!("{error}");
+    }
+    const ROW_BYTES: usize = LOGITS_WIDTH * size_of::<f32>();
+    const WINDOW_BYTES: usize = WINDOW_FRAMES * ROW_BYTES;
+    color_eyre::eyre::ensure!(
+        output.logits.len() == keeps.len() * WINDOW_BYTES,
+        "Неверный размер выхода Sylla"
+    );
+    let logits: Vec<_> = output
+        .logits
+        .chunks_exact(WINDOW_BYTES)
+        .zip(keeps)
+        .flat_map(|(window, (from, to))| {
+            window[from * ROW_BYTES..to * ROW_BYTES]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+        })
+        .map(f32::from_le_bytes)
+        .collect();
+    let lines: Vec<_> = lyrics.lines.iter().map(|line| line.text.clone()).collect();
+    let alignment = align_lines(&logits, logits.len() / LOGITS_WIDTH, &lines, &vocab)?;
+    lyrics.synced = true;
+    for (line, ((time, words), starts)) in lyrics.lines.iter_mut().zip(
+        alignment
+            .line_times_ms
+            .into_iter()
+            .zip(alignment.word_times_ms)
+            .zip(alignment.word_start_utf16),
+    ) {
+        line.time_ms = time;
+        line.word_times_ms = words;
+        line.word_start_utf16 = starts;
+    }
+    Ok(lyrics)
+}
+
+#[cfg(test)]
+mod local_lyrics_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alignment_is_available_after_reopening_without_a_model() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("yamusic-local-lyrics-{}-{unique}", std::process::id()));
+        let lyrics = LyricsData {
+            synced: true,
+            lines: vec![LyricLine {
+                time_ms: 1000,
+                text: "Два слова".into(),
+                word_times_ms: vec![1000, 1200],
+                word_start_utf16: vec![0, 4],
+            }],
+        };
+        LocalLyrics::new(&dir).save("42", &lyrics).await.unwrap();
+        let reopened = LocalLyrics::new(&dir);
+        assert!(reopened.model_dir().await.is_none());
+        assert_eq!(reopened.load("42").await, Some(lyrics));
+        assert!(reopened.load("43").await.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_all_results_covers_every_model_and_legacy_giga_copies() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("yamusic-local-lyrics-{}-{unique}", std::process::id()));
+        let store = LocalLyrics::new(&dir);
+        let directories = [
+            &store.results, &store.giga_tpu_results, &store.giga_cpu_results,
+            &store.giga_legacy_results, &store.ultra_recognition, &store.ultra_alignment,
+        ];
+        let lyrics = LyricsData { synced: true, lines: vec![] };
+        for directory in directories {
+            LocalLyrics::write_result(directory, "42", &lyrics).await.unwrap();
+            LocalLyrics::write_result(directory, "43", &lyrics).await.unwrap();
+        }
+
+        store.delete(neural_track_id("42:17"), &NeuralLyricsKind::ALL).await.unwrap();
+        store.delete("42", &NeuralLyricsKind::ALL).await.unwrap();
+        for directory in directories {
+            assert!(!LocalLyrics::result_path(directory, "42").exists());
+            assert!(LocalLyrics::result_path(directory, "43").is_file());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Трек источника по индексу (с названием списка для очереди).
@@ -1302,9 +2153,11 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
             }
         }
         Cmd::RedownloadModel => e.redownload_offline_program(),
-        Cmd::DownloadFrom(s) => {
-            if let Some(v) = source_tracks(e, pages, &s).map(|(_, v)| v.to_vec()) {
-                e.download_tracks(v);
+        Cmd::DownloadFrom(s, key) => {
+            if let Some((title, tracks)) = source_tracks(e, pages, &s).map(|(title, tracks)| (title, tracks.to_vec())) {
+                e.download_tracks(key, title, tracks);
+            } else {
+                e.toast_err("Список треков ещё загружается".into());
             }
         }
         Cmd::LikeFrom(s, i) => {
@@ -1497,6 +2350,8 @@ fn command(e: &mut Engine, pages: &mut Pages, ptx: &UnboundedSender<Reply>, c: C
         }
         Cmd::Presave(id, name, on) => e.set_entity(engine::Entity::Presave, id, name, on),
         Cmd::Export(..) => {}
+        Cmd::AlignLyrics(..) | Cmd::TranscribeLyrics(..) | Cmd::RunUltra(..) | Cmd::RunEchora(..) | Cmd::PreferEchora(..) | Cmd::DeleteNeuralLyrics(..) |
+        Cmd::NeuralLyricsResults(..) | Cmd::NeuralTrackCatalog(..) | Cmd::NeuralTrackPreview(..) => {}
         Cmd::Shutdown => {}
     }
 }
@@ -1511,6 +2366,7 @@ struct Publisher {
     queue_mark: Option<(u64, u64, usize, usize)>,
     playlists_mark: Option<(usize, u64, usize)>,
     downloaded_mark: Option<usize>,
+    bulk_download: Option<CollectionDownload>,
     settings: Option<SettingsData>,
     settings_at: Option<Instant>,
 }
@@ -1562,6 +2418,17 @@ impl Publisher {
         if self.downloaded_mark != Some(dl) {
             self.downloaded_mark = Some(dl);
             l.on_downloaded(e.library.ids());
+        }
+        let progress = e.bulk_download.as_ref().map(|progress| CollectionDownload {
+            key: progress.key.clone(),
+            title: progress.title.clone(),
+            total: progress.total as u64,
+            downloaded: progress.downloaded as u64,
+            failed: progress.failed as u64,
+        });
+        if self.bulk_download != progress {
+            self.bulk_download = progress.clone();
+            l.on_bulk_download(progress);
         }
         if self.playlists_mark != Some(mark) {
             self.playlists_mark = Some(mark);

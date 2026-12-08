@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "version": 1,
+  "revision": "4ce23f0da639c52b1805c6ddd1c00bb724900b49",
+  "batch_size": 1,
+  "accelerator": "gpu",
+  "assets": [
+    {
+      "name": "part-0.tflite",
+      "bytes": 583138808,
+      "sha256": "c9ef4d6e652ff9063b811febc5909112cc0b01055043970dc901547724be7574"
+    },
+    {
+      "name": "part-1.tflite",
+      "bytes": 582474108,
+      "sha256": "2991a44e253b43c4a969efb30140f87e9494da16eac3f23a725eae70620ad649"
+    },
+    {
+      "name": "part-2.tflite",
+      "bytes": 582475180,
+      "sha256": "37c4c65feb2ace09d1ea214fa8677337b5ce18fc9c294aa760522fdc95812aa8"
+    },
+    {
+      "name": "part-3.tflite",
+      "bytes": 586251836,
+      "sha256": "86e4cd924498f168c324b05a592717ecedf991516438e500614f959ffa203d30"
+    },
+    {
+      "name": "position-matrix.fp32",
+      "bytes": 104769920,
+      "sha256": "e935363181edee1f06526bb37695632e293f0bd1afd8651cf587feac637c1c81"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 12488,
+      "sha256": "2d9fa2ffb8a0b24ddc33cd30b6a7217dcda08a0a55115d50df9cd9ee23aae6ff"
+    }
+  ]
+}

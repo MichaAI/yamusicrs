@@ -37,6 +37,7 @@ ctr.workspace = true
 hex.workspace = true
 
 symphonia.workspace = true
+rustfft = "6.4"
 cavacore-rs = { git = "https://github.com/dekuraan/bava", rev = "949bc6732e37b21f0d865ca0b8bb8536705f34c3" }
 pipewire = { workspace = true, optional = true }
 rtrb.workspace = true

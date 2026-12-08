@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "version": 1,
+  "revision": "ff5ebebe58e3dae54406c1fd07a49f76de9ff8a8",
+  "batch_size": 1,
+  "accelerator": "cpu",
+  "assets": [
+    {
+      "name": "part-0.tflite",
+      "bytes": 149213472,
+      "sha256": "d6cb1b5683d22e4c96fd14f9cf5ff4badf9f76a3b6a50910cca83d502321f274"
+    },
+    {
+      "name": "part-1.tflite",
+      "bytes": 149028144,
+      "sha256": "d50731a5eaa1b6fd1a81df8ce4036679fa1f243eceddcd087054bec1b8a4f9aa"
+    },
+    {
+      "name": "part-2.tflite",
+      "bytes": 149029200,
+      "sha256": "a16668a091ec5fa1ae513b361afcec7b5c6d2b314b02fae121be2c61efb8c189"
+    },
+    {
+      "name": "part-3.tflite",
+      "bytes": 149987632,
+      "sha256": "8e345f8cba589ab0606562208d8ef76f7f23408a35edb4cb515035851c453cc3"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 12488,
+      "sha256": "2d9fa2ffb8a0b24ddc33cd30b6a7217dcda08a0a55115d50df9cd9ee23aae6ff"
+    }
+  ]
+}

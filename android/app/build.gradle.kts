@@ -40,6 +40,7 @@ android {
     packaging {
         jniLibs {
             if (project.hasProperty("debuggable")) keepDebugSymbols += "**/*.so"
+            useLegacyPackaging = true
         }
     }
 
@@ -130,6 +131,10 @@ dependencies {
     implementation("androidx.media3:media3-session:1.11.1")
     implementation("androidx.media3:media3-common:1.11.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // LiteRT CompiledModel для общей CPU/GPU/NPU реализации AOT-модели.
+    implementation("com.google.ai.edge.litert:litert:2.4.1")
+    implementation("com.google.ai.edge.litert:litert-gpu:2.4.1")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
     // UniFFI-привязки ходят в .so через JNA.
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 

@@ -55,7 +55,9 @@ impl AAudioOut {
                 .format(AudioFormat::PCM_Float)
                 .sample_rate(f.rate as i32)
                 .channel_count(f.channels as i32)
-                .performance_mode(AudioPerformanceMode::None)
+                // Ask AAudio for its low-latency callback thread. AAudio schedules this
+                // callback with audio priority; the decoder has its own best-effort hint.
+                .performance_mode(AudioPerformanceMode::LowLatency)
                 .usage(AudioUsage::Media)
                 .content_type(AudioContentType::Music)
                 .data_callback(Box::new(move |_s, data, frames| {

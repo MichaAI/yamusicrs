@@ -312,6 +312,8 @@ pub(super) fn spawn(
     std::thread::Builder::new()
         .name("decoder".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            super::priority::playback_decoder_priority();
             let (prep_tx, prep_rx) = crossbeam_channel::unbounded();
             let mut d = Dec {
                 shared,

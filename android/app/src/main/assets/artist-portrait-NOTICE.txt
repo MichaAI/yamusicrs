@@ -1,0 +1,8 @@
+MODNet photographic portrait matting by Zhanghan Ke, Jiayu Sun, Kaican Li, Qiong Yan, and Rynson W. H. Lau.
+https://github.com/ZHKKKe/MODNet
+
+PyTorch inference port and converted photographic weights by Yakhyokhuja Valikhujaev.
+https://github.com/yakhyo/modnet/commit/35198d10c55804c519b2a7a182a3050228018735
+
+The fixed 256 × 256 graph was exported with LiteRT Torch and AOT compiled for Tensor G4.
+The squeeze-and-excitation weights use implicit broadcasting in the export.

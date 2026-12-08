@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "version": 1,
+  "revision": "dc70e62ecbf50d6c0bbf60e5391c67cb61c00002",
+  "batch_size": 1,
+  "assets": [
+    {"name": "part-0.tflite", "bytes": 302014432, "sha256": "8530551eac31c3f6108e570a6ec76d256cce8c5dea520e58a2c1e9786945a4ef"},
+    {"name": "part-1.tflite", "bytes": 301539552, "sha256": "86e738cf3ca07dc353556ff4dcc8fa87174ac24a811622184f0bb3afe342bd33"},
+    {"name": "part-2.tflite", "bytes": 301539552, "sha256": "9c35ba77835728eb087b2dd4842998fe6f1b9d9946811a8477f2c357b5311e08"},
+    {"name": "part-3.tflite", "bytes": 303452128, "sha256": "12b2e7995f56962eb4a3965bcd1afa05ce5182a37eed1d26e52ec3116b260d68"},
+    {"name": "position-matrix.fp16", "bytes": 52384960, "sha256": "c50a9d6563e5a3b8fe8a2949160fb7b1074246c47a64bf1b2f6112cacf6b4ead"},
+    {"name": "vocab.json", "bytes": 12488, "sha256": "2d9fa2ffb8a0b24ddc33cd30b6a7217dcda08a0a55115d50df9cd9ee23aae6ff"}
+  ]
+}

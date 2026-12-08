@@ -43,6 +43,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.input.pointer.pointerInput
@@ -200,10 +202,14 @@ fun rememberCoverTap(url: String?): Pair<Modifier, () -> Unit> {
     return mod to tap
 }
 
-/** «Скачано N из M» с полосой: сколько списка уже играет без сети. `compact` — по левому краю, во всю ширину. */
 @Composable
-private fun DownloadProgress(have: Int, total: Int, compact: Boolean = false) {
-    val f by animateFloatAsState(have.toFloat() / total, MaterialTheme.motionScheme.defaultSpatialSpec(), label = "have")
+internal fun DownloadProgress(
+    have: Int, total: Int, failed: Int = 0, title: String? = null, compact: Boolean = false,
+) {
+    val f by animateFloatAsState(
+        (have.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f),
+        MaterialTheme.motionScheme.defaultSpatialSpec(), label = "have",
+    )
     Column(
         Modifier.fillMaxWidth(if (compact) 1f else 0.7f),
         horizontalAlignment = if (compact) Alignment.Start else Alignment.CenterHorizontally,
@@ -212,14 +218,21 @@ private fun DownloadProgress(have: Int, total: Int, compact: Boolean = false) {
             Icon(Ic.Download, null, Modifier.size(if (compact) 14.dp else 16.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(6.dp))
             Text(
-                if (have == total) "Скачан целиком" else "Скачано $have из $total",
+                title ?: if (have == total) "Скачан целиком" else "Скачано $have из $total",
                 style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         Spacer(Modifier.height(if (compact) 4.dp else 6.dp))
         Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
             Box(Modifier.fillMaxWidth(f).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
+        }
+        if (failed > 0) {
+            Spacer(Modifier.height(4.dp))
+            Text("Часть треков не скачалась", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error)
         }
     }
 }
@@ -764,13 +777,18 @@ private fun gridPadding() = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp
 @Composable
 private fun TracksPage(app: YaApp, nav: Nav, p: Page.Tracks, src: Source, share: String?) {
     val now = LocalNow.current
+    val downloadKey = share ?: src.toString()
+    val bulk by app.collectionDownload.collectAsStateWithLifecycle()
+    val activeDownload = bulk?.takeIf { it.key == downloadKey }
+    val available = p.tracks.count { it.available }
+    val have = p.tracks.count { app.isDownloaded(it.id) }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val nowAt = remember(p.tracks, now.id) { p.tracks.indexOfFirst { it.id == now.id }.takeIf { it >= 0 } }
     Box(Modifier.fillMaxSize()) {
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), state = list, contentPadding = PaddingValues(bottom = 120.dp)) {
         // Место под «Назад»: сама кнопка висит поверх списка и не уезжает с ним.
         item(contentType = "bar") { Spacer(Modifier.height(64.dp)) }
-        if (app.compactHeader()) item(contentType = "hero-compact") { CompactHero(app, nav, p, src) } else
+        if (app.compactHeader()) item(contentType = "hero-compact") { CompactHero(app, nav, p, src, activeDownload) } else
         item(contentType = "hero") {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (p.cover != null) {
@@ -813,10 +831,14 @@ private fun TracksPage(app: YaApp, nav: Nav, p: Page.Tracks, src: Source, share:
                 } else if (p.subtitle.isNotEmpty()) {
                     Text(p.subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
                 }
-                val have = p.tracks.count { app.isDownloaded(it.id) }
-                if (have > 0) {
+                if (activeDownload != null || have > 0) {
                     Spacer(Modifier.height(14.dp))
-                    DownloadProgress(have, p.tracks.size)
+                    if (activeDownload != null) {
+                        DownloadProgress(activeDownload.downloaded.toInt(), activeDownload.total.toInt(),
+                            failed = activeDownload.failed.toInt())
+                    } else {
+                        DownloadProgress(have, p.tracks.size)
+                    }
                 }
                 Spacer(Modifier.height(16.dp))
                 Spacer(Modifier.height(12.dp))
@@ -861,15 +883,8 @@ private fun TracksPage(app: YaApp, nav: Nav, p: Page.Tracks, src: Source, share:
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val plate = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.9f)
-        // Скачать список целиком (или докачать недостающее): недоступные пропускаются, идёт в фоне, итог — тостом.
         val offline = app.state.collectAsStateWithLifecycle().value?.offline == true
-        val left = p.tracks.count { it.available && !app.isDownloaded(it.id) }
-        if (left > 0 && !offline) {
-            ShapeIconButton(
-                Ic.Download, if (left == p.tracks.size) "Скачать всё" else "Докачать ($left)",
-                { app.core.downloadFrom(src) }, size = 48.dp, container = plate,
-            )
-        }
+        val left = available - have
         // Альбом в коллекцию — как F в TUI. Ответ ядра не ждём: сердце сразу, откат придёт ошибкой.
         p.album?.let { a ->
             var liked by remember(a.id) { mutableStateOf(p.liked) }
@@ -886,9 +901,11 @@ private fun TracksPage(app: YaApp, nav: Nav, p: Page.Tracks, src: Source, share:
                 tint = if (liked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
         }
-        if (share != null) {
-            val ctx = androidx.compose.ui.platform.LocalContext.current
-            ShapeIconButton(Ic.Share, "Поделиться", { shareText(ctx, share) }, size = 48.dp, container = plate)
+        if (share != null || left > 0 && !offline && bulk == null || activeDownload != null) {
+            val download = if (left > 0 && !offline && bulk == null) {
+                ({ app.core.downloadFrom(src, downloadKey) })
+            } else null
+            CollectionPageMenu(p.title, share, download, activeDownload != null, plate)
         }
     }
     if (p.tracks.isNotEmpty()) FloatingPlay { app.core.playFrom(src, 0u) }
@@ -998,11 +1015,14 @@ private fun HeroCover(app: YaApp, nav: Nav, p: Page.Tracks, src: Source, size: D
 
 /**
  * Компактная шапка (настройка «Вид»): обложка слева, всё остальное — плотным столбцом справа.
- * Ничего не теряется: название, исполнители с аватарами, тип, дата, число треков, скачанное, трейлер.
+ * Название, исполнители с аватарами, тип, дата, число треков и трейлер.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun CompactHero(app: YaApp, nav: Nav, p: Page.Tracks, src: Source) {
+internal fun CompactHero(
+    app: YaApp, nav: Nav, p: Page.Tracks, src: Source,
+    activeDownload: uniffi.yamusic_android.CollectionDownload? = null,
+) {
     val cs = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         if (p.cover != null) {
@@ -1036,7 +1056,14 @@ internal fun CompactHero(app: YaApp, nav: Nav, p: Page.Tracks, src: Source) {
                 Text(p.subtitle, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
             val have = p.tracks.count { app.isDownloaded(it.id) }
-            if (have > 0) DownloadProgress(have, p.tracks.size, compact = true)
+            if (activeDownload != null || have > 0) {
+                DownloadProgress(
+                    activeDownload?.downloaded?.toInt() ?: have,
+                    activeDownload?.total?.toInt() ?: p.tracks.size,
+                    failed = activeDownload?.failed?.toInt() ?: 0,
+                    compact = true,
+                )
+            }
             if (a != null && p.tracks.size > 1) {
                 Pill(Ic.Play, "Трейлер", accent = false, small = true) { app.core.playTrailer("albums", a.id, a.title) }
             }
@@ -1311,10 +1338,11 @@ private fun CardText(vararg info: androidx.compose.ui.text.TextStyle, content: @
 fun AlbumCard(app: YaApp, a: AlbumItem, width: Dp?, onClick: () -> Unit) {
     val (cover, tap) = rememberCoverTap(a.cover)
     // Концентрично: обложка 20 + отступ 6 = 26.
-    Column(
+    Box(
         (if (width != null) Modifier.width(width + 12.dp) else Modifier.fillMaxWidth())
-            .bounceClick(RoundedCornerShape(26.dp), onClick = { tap(); onClick() }).padding(6.dp),
+            .padding(6.dp),
     ) {
+      Column(Modifier.bounceClick(RoundedCornerShape(26.dp), onClick = { tap(); onClick() })) {
         Art(app, a.cover, (if (width != null) Modifier.size(width) else Modifier.fillMaxWidth().aspectRatio(1f)).then(cover), corner = 20.dp)
         Spacer(Modifier.height(8.dp))
         CardText(MaterialTheme.typography.bodySmall, MaterialTheme.typography.labelSmall) {
@@ -1325,6 +1353,7 @@ fun AlbumCard(app: YaApp, a: AlbumItem, width: Dp?, onClick: () -> Unit) {
                 a.year?.let { Text(it.toString(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
+      }
     }
 }
 
@@ -1467,10 +1496,11 @@ private fun AboutPage(app: YaApp, nav: Nav, p: Page.About, title: String) {
 @Composable
 fun PlaylistCard(app: YaApp, p: PlaylistItem, width: Dp?, onClick: () -> Unit) {
     val (cover, tap) = rememberCoverTap(p.cover)
-    Column(
+    Box(
         (if (width != null) Modifier.width(width + 12.dp) else Modifier.fillMaxWidth())
-            .bounceClick(RoundedCornerShape(26.dp), onClick = { tap(); onClick() }).padding(6.dp),
+            .padding(6.dp),
     ) {
+      Column(Modifier.bounceClick(RoundedCornerShape(26.dp), onClick = { tap(); onClick() })) {
         Box(
             if (width != null) Modifier.size(width) else Modifier.fillMaxWidth().aspectRatio(1f),
             contentAlignment = Alignment.Center,
@@ -1492,6 +1522,28 @@ fun PlaylistCard(app: YaApp, p: PlaylistItem, width: Dp?, onClick: () -> Unit) {
             if (p.trackCount > 0u) {
                 Text(tracksWord(p.trackCount.toInt()), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
+        }
+      }
+    }
+}
+
+@Composable
+private fun CollectionPageMenu(title: String, share: String?, download: (() -> Unit)?, downloading: Boolean, plate: Color) {
+    var expanded by remember(title, share) { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Box {
+        ShapeIconButton(Ic.More, "Действия: $title", { expanded = true }, size = 48.dp, container = plate)
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (download != null || downloading) {
+                DropdownMenuItem(
+                    text = { Text(if (downloading) "Скачивание…" else "Скачать") },
+                    leadingIcon = { Icon(Ic.Download, null) },
+                    enabled = download != null,
+                    onClick = { expanded = false; download?.invoke() },
+                )
+            }
+            if (share != null) DropdownMenuItem(text = { Text("Поделиться") },
+                leadingIcon = { Icon(Ic.Share, null) }, onClick = { expanded = false; shareText(context, share) })
         }
     }
 }
@@ -1959,12 +2011,19 @@ private fun Legend(color: Color, text: String) {
 /** Выбор одного из вариантов: связанная группа кнопок MD3E (выбранная — полностью круглая). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun Segments(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun Segments(
+    options: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    enabledIndices: Set<Int> = options.indices.toSet(),
+) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
         options.forEachIndexed { i, o ->
             ToggleButton(
                 checked = i == selected,
                 onCheckedChange = { onSelect(i) },
+                enabled = i in enabledIndices,
                 modifier = Modifier.weight(1f),
                 shapes = when (i) {
                     0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
@@ -2005,7 +2064,16 @@ private val SWITCH_FADES = listOf(0f, 0.4f, 0.8f, 1.5f)
 private val CACHE_LIMITS = listOf(0.5f, 1f, 2f, 5f)
 private val SMART_LIMITS = listOf(1f, 2f, 5f, 10f, 20f)
 
-enum class SettingsPage { Main, Offline, Spectrum, Protocols, TrackProgress, BitPerfect }
+enum class SettingsPage {
+    Main, Offline, Spectrum, Protocols, TrackProgress, BitPerfect, Neural,
+    NeuralRecognition, NeuralAlignment, NeuralPortraits;
+
+    val parent: SettingsPage
+        get() = when (this) {
+            NeuralRecognition, NeuralAlignment, NeuralPortraits -> Neural
+            else -> Main
+        }
+}
 
 internal enum class SettingsDivider(val label: String) {
     Space("Пробел"),
@@ -2029,7 +2097,7 @@ fun SettingsTab(app: YaApp, transition: Transition<SettingsPage>, navigate: (Set
     transition.AnimatedContent(
         modifier = Modifier.fillMaxSize().clipToBounds(),
         transitionSpec = {
-            val dir = if (targetState == SettingsPage.Main) -1 else 1
+            val dir = if (targetState == initialState.parent) -1 else 1
             (slideInHorizontally { it * dir / 4 } + fadeIn()) togetherWith (slideOutHorizontally { -it * dir / 4 } + fadeOut())
         },
     ) { page ->
@@ -2039,6 +2107,8 @@ fun SettingsTab(app: YaApp, transition: Transition<SettingsPage>, navigate: (Set
                 SettingsPage.Offline -> OfflineSettings(app, s) { navigate(SettingsPage.Main) }
                 SettingsPage.Spectrum -> SpectrumSettings(app, s) { navigate(SettingsPage.Main) }
                 SettingsPage.Protocols -> ProtocolSettings(app, s) { navigate(SettingsPage.Main) }
+                SettingsPage.Neural, SettingsPage.NeuralRecognition, SettingsPage.NeuralAlignment,
+                SettingsPage.NeuralPortraits -> NeuralSettings(app, page, navigate)
                 SettingsPage.BitPerfect -> BitPerfectSettings(app) { navigate(SettingsPage.Main) }
                 SettingsPage.TrackProgress -> TrackProgressSettings(app.trackProgressStyle(), app::setTrackProgressStyle) {
                     navigate(SettingsPage.Main)
@@ -2154,6 +2224,11 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
                 ) { app.core.setReportPlays(it) }
             }
         }
+        Section("Локальные функции", "Модели обрабатывают звук и фотографии на устройстве.") {
+            SubmenuRow("Нейросети", "Распознавание и разметка текста, портреты и сборки моделей") {
+                navigate(SettingsPage.Neural)
+            }
+        }
         Section("Пресейвы", "Когда напоминать о выходе сохранённых заранее релизов.") {
             val ctx = androidx.compose.ui.platform.LocalContext.current
             var hour by remember { mutableIntStateOf(ReleaseAlarms.hour(ctx)) }
@@ -2212,7 +2287,16 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
                 ) { if (!free) askBackground(ctx, onlyOnce = false) }
             }
         }
-        Section("Вид", "Оформление плеера, обложек и меню настроек.") {
+        Section("Визуал", "Оформление плеера, текста песен, обложек и меню настроек.") {
+            Group(null, null) {
+                val wordHighlight by app.lyricWordHighlight.collectAsStateWithLifecycle()
+                Toggle(
+                    "Подсветка по словам",
+                    "Если есть таймкоды только строк, подсвечивается строка целиком",
+                    wordHighlight,
+                    app::setLyricWordHighlight,
+                )
+            }
             Group("Разделители в меню", "Как оформить промежутки между пунктами настроек.") {
                 val options = SettingsDivider.entries
                 Segments(
@@ -2272,6 +2356,595 @@ private fun MainSettings(app: YaApp, s: SettingsData, navigate: (SettingsPage) -
             textAlign = TextAlign.Center,
         )
     }
+}
+
+private const val ULTRA_NAME = "Parakeet Ultra"
+private const val GIGA_NAME = "GigaAM"
+private const val SYLLA_NAME = "Sylla"
+private const val ECHORA_NAME = "Echora Kara"
+private const val PP_MATTING_NAME = "PP-MattingV2"
+
+private data class NeuralTaskSelection(val recognition: String?, val alignment: String?, val portraits: String?)
+
+@Composable
+private fun neuralTaskSelection(app: YaApp): NeuralTaskSelection {
+    val ultra by app.ultraReady.collectAsStateWithLifecycle()
+    val giga by app.gigaReady.collectAsStateWithLifecycle()
+    val sylla by app.syllaAotReady.collectAsStateWithLifecycle()
+    val preferRecognition by app.preferUltraRecognition.collectAsStateWithLifecycle()
+    val preferAlignment by app.preferUltraAlignment.collectAsStateWithLifecycle()
+    val ppReady by app.ppReady.collectAsStateWithLifecycle()
+    val portraitModel by app.artistModel.collectAsStateWithLifecycle()
+    val echoraReady by app.echoraReady.collectAsStateWithLifecycle()
+    val preferEchora by app.preferEchora.collectAsStateWithLifecycle()
+    val portraitAccelerator by app.artistAccelerator.collectAsStateWithLifecycle()
+    val portraitDownload by app.artistCutoutDownload.collectAsStateWithLifecycle()
+    val deleting by app.deletingNeuralModel.collectAsStateWithLifecycle()
+    val portrait = remember(app, portraitAccelerator, portraitDownload, deleting) {
+        app.portraitBuildFiles()[portraitAccelerator]?.installed == true
+    }
+    return NeuralTaskSelection(
+        recognition = if (ultra && (preferRecognition || !giga)) ULTRA_NAME else GIGA_NAME.takeIf { giga },
+        alignment = when {
+            echoraReady && preferEchora -> ECHORA_NAME
+            ultra && (preferAlignment || !sylla) -> ULTRA_NAME
+            else -> SYLLA_NAME.takeIf { sylla }
+        },
+        portraits = if (portraitModel == NeuralVariant.PpMatting && ppReady) "$PP_MATTING_NAME · TPU"
+            else "MODNet · ${portraitAccelerator.title}".takeIf { portrait },
+    )
+}
+
+private enum class NeuralTask(
+    val page: SettingsPage, val title: String, val description: String, val icon: ImageVector,
+) {
+    Recognition(SettingsPage.NeuralRecognition, "Распознавание текста", "Получает текст и таймкоды из вокала", Ic.Wave),
+    Alignment(SettingsPage.NeuralAlignment, "Разметка текста", "Добавляет таймкоды к готовому тексту", Ic.Lyrics),
+    Portraits(SettingsPage.NeuralPortraits, "Портреты исполнителей", "Убирает фон с фото на экране волны", Ic.Person),
+}
+
+@Composable
+internal fun NeuralSettings(app: YaApp, page: SettingsPage, navigate: (SettingsPage) -> Unit) {
+    val task = NeuralTask.entries.find { it.page == page }
+    BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding()) {
+        val margin = if (maxWidth >= 600.dp) 24.dp else 16.dp
+        if (maxWidth >= 840.dp && maxHeight >= 480.dp) {
+            val listWidth = if (maxWidth >= 1200.dp) 412.dp else 360.dp
+            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center) {
+                Box(Modifier.width(listWidth).fillMaxHeight()) {
+                    NeuralTaskList(app, task, margin, navigate)
+                }
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Box(Modifier.width(456.dp).fillMaxHeight()) {
+                    if (task == null) {
+                        Column(Modifier.padding(24.dp).padding(top = 80.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            NeuralHeading("Выберите задачу")
+                            NeuralSupporting("Здесь появятся настройки модели и сохранённые результаты")
+                        }
+                    } else {
+                        NeuralTaskSettings(app, task.page, margin, back = null)
+                    }
+                }
+            }
+        } else if (task == null) {
+            NeuralTaskList(app, null, margin, navigate)
+        } else {
+            NeuralTaskSettings(app, task.page, margin) { navigate(SettingsPage.Neural) }
+        }
+    }
+}
+
+@Composable
+private fun NeuralTaskList(app: YaApp, selected: NeuralTask?, margin: Dp, navigate: (SettingsPage) -> Unit) {
+    val selection = neuralTaskSelection(app)
+    val gigaAccelerator by app.gigaAccelerator.collectAsStateWithLifecycle()
+    val syllaVariant by app.syllaVariant.collectAsStateWithLifecycle()
+    Column(Modifier.fillMaxSize()) {
+        MediumFlexibleTopAppBar(
+            title = { Text("Нейросети") },
+            subtitle = { Text("Модели для текстов и портретов") },
+            navigationIcon = {
+                IconButton(onClick = { navigate(SettingsPage.Main) }) { Icon(Ic.Back, "Назад") }
+            },
+            windowInsets = WindowInsets(0, 0, 0, 0),
+        )
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
+            Column(
+                Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = margin).padding(top = 16.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+            ) {
+                NeuralTask.entries.forEachIndexed { index, task ->
+                    val model = when (task) {
+                        NeuralTask.Recognition -> selection.recognition?.let {
+                            "$it · ${if (it == ULTRA_NAME) "TPU" else gigaAccelerator.title}"
+                        }
+                        NeuralTask.Alignment -> selection.alignment?.let {
+                            "$it · ${if (it == ULTRA_NAME || it == ECHORA_NAME) "TPU" else syllaVariant.accelerators.single().title}"
+                        }
+                        NeuralTask.Portraits -> selection.portraits
+                    }
+                    val rowColors = MaterialTheme.colorScheme
+                    SegmentedListItem(
+                        selected = selected == task,
+                        onClick = { navigate(task.page) },
+                        shapes = ListItemDefaults.segmentedShapes(index = index, count = NeuralTask.entries.size),
+                        colors = ListItemDefaults.colors(
+                            containerColor = rowColors.surfaceContainerLow,
+                            selectedContainerColor = rowColors.secondaryContainer,
+                            selectedContentColor = rowColors.onSecondaryContainer,
+                            selectedSupportingContentColor = rowColors.onSecondaryContainer,
+                            selectedLeadingContentColor = rowColors.onSecondaryContainer,
+                        ),
+                        leadingContent = { Icon(task.icon, null) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(task.description)
+                                Text(model ?: "Модель не установлена", style = MaterialTheme.typography.labelMedium)
+                            }
+                        },
+                    ) { Text(task.title) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NeuralHeading(text: String) {
+    Text(text, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+}
+
+@Composable
+private fun NeuralSupporting(text: String) {
+    Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private data class LocalNeuralOption(
+    val title: String,
+    val detail: String,
+    val selected: Boolean,
+    val choose: () -> Unit,
+)
+
+@Composable
+internal fun NeuralTaskSettings(app: YaApp, page: SettingsPage, margin: Dp = 16.dp, back: (() -> Unit)?) {
+    val task = NeuralTask.entries.first { it.page == page }
+    val selection = neuralTaskSelection(app)
+    val deleting by app.deletingNeuralModel.collectAsStateWithLifecycle()
+    val ultraReady by app.ultraReady.collectAsStateWithLifecycle()
+    val ultraImport by app.ultraImport.collectAsStateWithLifecycle()
+    val ultraProgress by app.ultraProgress.collectAsStateWithLifecycle()
+    val gigaAccelerator by app.gigaAccelerator.collectAsStateWithLifecycle()
+    val gigaDownload by app.gigaDownload.collectAsStateWithLifecycle()
+    val gigaProgress by app.gigaProgress.collectAsStateWithLifecycle()
+    val syllaVariant by app.syllaVariant.collectAsStateWithLifecycle()
+    val syllaVersion by app.syllaModelVersion.collectAsStateWithLifecycle()
+    val syllaDownloading by app.syllaDownloading.collectAsStateWithLifecycle()
+    val syllaDownloadProgress by app.syllaDownloadProgress.collectAsStateWithLifecycle()
+    val syllaDownloadStatus by app.syllaDownloadStatus.collectAsStateWithLifecycle()
+    val syllaProgress by app.syllaProgress.collectAsStateWithLifecycle()
+    val auto by app.syllaAuto.collectAsStateWithLifecycle()
+    val portraitModel by app.artistModel.collectAsStateWithLifecycle()
+    val ppReady by app.ppReady.collectAsStateWithLifecycle()
+    val echoraReady by app.echoraReady.collectAsStateWithLifecycle()
+    val tensorDownload by app.tensorPackageDownload.collectAsStateWithLifecycle()
+    val portraitAccelerator by app.artistAccelerator.collectAsStateWithLifecycle()
+    val portraitDownload by app.artistCutoutDownload.collectAsStateWithLifecycle()
+    val portraitEnabled by app.artistCutoutEnabled.collectAsStateWithLifecycle()
+    val recognition = page == SettingsPage.NeuralRecognition
+    val portraits = page == SettingsPage.NeuralPortraits
+    val active = when {
+        recognition -> selection.recognition
+        portraits -> selection.portraits
+        else -> selection.alignment
+    }
+    val gigaFiles = remember(app, gigaDownload, deleting) { if (recognition) app.gigaBuildFiles() else emptyMap() }
+    val syllaFiles = remember(app, syllaVariant, syllaVersion, syllaDownloading, deleting) {
+        if (!recognition && !portraits) app.syllaBuildFiles() else emptyMap()
+    }
+    val portraitFiles = remember(app, portraitDownload, deleting) { if (portraits) app.portraitBuildFiles() else emptyMap() }
+    val busy = deleting || tensorDownload != null || when {
+        portraits -> portraitDownload != null
+        recognition -> gigaDownload != null || gigaProgress != null || ultraImport != null || ultraProgress != null
+        else -> syllaDownloading || syllaProgress != null || ultraImport != null || ultraProgress != null
+    }
+    val installed = buildList {
+        if (recognition) {
+            gigaFiles.forEach { (accelerator, files) ->
+                if (files.installed && NeuralVariant.GigaCtc.unavailableReason(accelerator) == null) {
+                    add(LocalNeuralOption(GIGA_NAME, "${accelerator.title} · ${neuralBuildSize(files.bytes)}",
+                        active == GIGA_NAME && accelerator == gigaAccelerator) { app.chooseRecognition(false, accelerator) })
+                }
+            }
+        } else if (portraits) {
+            portraitFiles.forEach { (accelerator, files) ->
+                if (files.installed && NeuralVariant.Modnet.unavailableReason(accelerator) == null) {
+                    val target = if (accelerator == NeuralAccelerator.Cpu) "CPU и GPU" else accelerator.title
+                    add(LocalNeuralOption("MODNet", "$target · ${neuralBuildSize(files.bytes)}",
+                        portraitModel == NeuralVariant.Modnet && accelerator == portraitAccelerator) { app.selectArtistAccelerator(accelerator) })
+                }
+            }
+        } else {
+            syllaFiles.forEach { (variant, files) ->
+                val accelerator = variant.accelerators.single()
+                if (files.installed && variant.unavailableReason(accelerator) == null) {
+                    add(LocalNeuralOption(variant.title, "${accelerator.title} · ${neuralBuildSize(files.bytes)}",
+                        active == SYLLA_NAME && variant == syllaVariant) { app.chooseAlignment(false, variant) })
+                }
+            }
+        }
+        if (portraits && ppReady) {
+            add(LocalNeuralOption(PP_MATTING_NAME, "TPU · 512 × 512 · ${neuralBuildSize(app.ppMattingBytes)}",
+                portraitModel == NeuralVariant.PpMatting) { app.selectPpMatting() })
+        }
+        if (!recognition && !portraits && echoraReady) {
+            add(LocalNeuralOption(ECHORA_NAME, "TPU · ${neuralBuildSize(app.echoraBytes)}",
+                active == ECHORA_NAME) { app.selectEchora() })
+        }
+        if (!portraits && ultraReady && tensorG4Supported) {
+            add(LocalNeuralOption(ULTRA_NAME, "TPU · ${neuralBuildSize(app.ultraBytes)}", active == ULTRA_NAME) {
+                if (recognition) app.chooseRecognition(true, gigaAccelerator) else app.chooseAlignment(true, syllaVariant)
+            })
+        }
+    }
+    var zipVariant by rememberSaveable { mutableStateOf<NeuralVariant?>(null) }
+    var zipAccelerator by rememberSaveable { mutableStateOf(NeuralAccelerator.Cpu) }
+    val openPack = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) when (val variant = zipVariant) {
+            null -> app.importUltra(uri)
+            NeuralVariant.GigaCtc -> app.importGiga(zipAccelerator, uri)
+            NeuralVariant.Modnet -> app.importArtistCutout(zipAccelerator, uri)
+            NeuralVariant.PpMatting, NeuralVariant.Echora -> app.installTensorPackage(variant, uri)
+            else -> app.importSyllaModel(variant, uri)
+        }
+    }
+    fun importZip(variant: NeuralVariant?, accelerator: NeuralAccelerator = NeuralAccelerator.Cpu) {
+        zipVariant = variant
+        zipAccelerator = accelerator
+        openPack.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+    }
+    var results by rememberSaveable { mutableStateOf<NeuralResultGroup?>(null) }
+
+    var showBuilds by rememberSaveable { mutableStateOf(false) }
+    var chooseResultGroup by rememberSaveable { mutableStateOf(false) }
+    val resultGroup = when (task) {
+        NeuralTask.Recognition -> NeuralResultGroup.Giga
+        NeuralTask.Alignment -> NeuralResultGroup.Sylla
+        NeuralTask.Portraits -> NeuralResultGroup.Portraits
+    }
+    val runProgress = if (portraits) null else if (active == ULTRA_NAME || active == ECHORA_NAME) ultraProgress
+        else if (recognition) gigaProgress else syllaProgress
+    val downloadProgress = listOfNotNull(
+        tensorDownload?.takeIf { (variant, _) ->
+            (portraits && variant == NeuralVariant.PpMatting) ||
+                (!portraits && !recognition && variant == NeuralVariant.Echora)
+        }?.second,
+        when (task) {
+            NeuralTask.Portraits -> portraitDownload
+            NeuralTask.Recognition -> gigaDownload
+            NeuralTask.Alignment -> syllaDownloadProgress.takeIf { syllaDownloading }
+        },
+        if (portraits) null else ultraImport?.let { it to app.ultraBytes },
+    )
+    val downloadStatus = syllaDownloadStatus.takeIf { task == NeuralTask.Alignment }
+
+    val localModule: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            NeuralHeading("На устройстве")
+            NeuralSupporting("Выберите установленную модель для этой задачи")
+            if (installed.isEmpty()) Text("Установленных моделей пока нет", style = MaterialTheme.typography.bodyMedium)
+            else Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                installed.forEach { option ->
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = if (option.selected) MaterialTheme.colorScheme.secondaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = if (option.selected) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onSurface,
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .selectable(option.selected, enabled = !busy, role = Role.RadioButton, onClick = option.choose)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(option.selected, onClick = null, enabled = !busy)
+                            Column(Modifier.padding(start = 12.dp)) {
+                                Text(option.title, style = MaterialTheme.typography.titleSmall)
+                                Text(option.detail, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            }
+            if (active == ECHORA_NAME) {
+                DeleteNeuralBuild("$ECHORA_NAME · TPU", !busy) { app.deleteTensorPackage(NeuralVariant.Echora) }
+            } else if (portraits && portraitModel == NeuralVariant.PpMatting) {
+                DeleteNeuralBuild("$PP_MATTING_NAME · TPU", !busy) { app.deleteTensorPackage(NeuralVariant.PpMatting) }
+            } else if (active == ULTRA_NAME) {
+                DeleteNeuralBuild("Parakeet Ultra · общая сборка для распознавания и разметки", !busy, app::deleteUltra)
+            } else if (active == GIGA_NAME) {
+                DeleteNeuralBuild("GigaAM · ${gigaAccelerator.title}", !busy) {
+                    app.deleteNeuralModel(NeuralVariant.GigaCtc, gigaAccelerator)
+                }
+            } else if (active == SYLLA_NAME) {
+                if (syllaVariant.accelerators.single() == NeuralAccelerator.Tpu) {
+                    FilledTonalButton(onClick = { app.downloadSyllaModel(syllaVariant) }, enabled = !busy) {
+                        Text("Обновить Sylla")
+                    }
+                }
+                DeleteNeuralBuild(syllaVariant.title, !busy) {
+                    app.deleteNeuralModel(syllaVariant, syllaVariant.accelerators.single())
+                }
+            } else if (portraits && active != null) {
+                val target = if (portraitAccelerator == NeuralAccelerator.Tpu) "TPU" else "CPU и GPU"
+                DeleteNeuralBuild("MODNet · $target", !busy) {
+                    app.deleteNeuralModel(NeuralVariant.Modnet, portraitAccelerator)
+                }
+            }
+        }
+    }
+    val downloadModule: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            NeuralHeading("Загрузка и импорт")
+            NeuralSupporting("Скачайте модель или установите её из ZIP")
+            if (recognition) {
+                gigaFiles.filter { (accelerator, files) ->
+                    !files.installed && NeuralVariant.GigaCtc.unavailableReason(accelerator) == null
+                }.forEach { (accelerator, files) ->
+                    DownloadNeuralRow(GIGA_NAME, accelerator.title, files.bytes, !busy,
+                        download = { app.downloadGiga(accelerator) },
+                        importZip = { importZip(NeuralVariant.GigaCtc, accelerator) })
+                }
+            } else if (portraits) {
+                listOf(NeuralAccelerator.Cpu, NeuralAccelerator.Tpu).forEach { accelerator ->
+                    val files = portraitFiles[accelerator]
+                    if (files?.installed == false && NeuralVariant.Modnet.unavailableReason(accelerator) == null) {
+                        val target = if (accelerator == NeuralAccelerator.Cpu) "CPU и GPU" else "TPU"
+                        DownloadNeuralRow("MODNet", target, files.bytes, !busy,
+                            download = { app.downloadArtistCutout(accelerator) },
+                            importZip = { importZip(NeuralVariant.Modnet, accelerator) })
+                    }
+                }
+            } else {
+                syllaFiles.forEach { (variant, files) ->
+                    val accelerator = variant.accelerators.single()
+                    if (!files.installed && variant.unavailableReason(accelerator) == null) {
+                        DownloadNeuralRow(variant.title, accelerator.title, files.bytes, !busy,
+                            download = { app.downloadSyllaModel(variant) },
+                            importZip = { importZip(variant) })
+                    }
+                }
+            }
+            if (tensorG4Supported && portraits && !ppReady) {
+                DownloadNeuralRow(PP_MATTING_NAME, "TPU · 512 × 512", app.ppMattingBytes, !busy,
+                    download = { app.installTensorPackage(NeuralVariant.PpMatting) },
+                    importZip = { importZip(NeuralVariant.PpMatting, NeuralAccelerator.Tpu) })
+            }
+            if (tensorG4Supported && !recognition && !portraits && !echoraReady) {
+                DownloadNeuralRow(ECHORA_NAME, "TPU · для некоммерческого использования", app.echoraBytes, !busy,
+                    download = { app.installTensorPackage(NeuralVariant.Echora) },
+                    importZip = { importZip(NeuralVariant.Echora, NeuralAccelerator.Tpu) })
+            }
+            if (!portraits && !ultraReady) {
+                if (tensorG4Supported) {
+                    DownloadNeuralRow(ULTRA_NAME, "TPU", app.ultraBytes, !busy,
+                        download = app::downloadUltra, importZip = { importZip(null) })
+                } else {
+                    Text("Parakeet Ultra доступен на Tensor G4", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (portraits && portraitFiles[NeuralAccelerator.Cpu]?.installed == true &&
+                (!tensorG4Supported || portraitFiles[NeuralAccelerator.Tpu]?.installed == true && ppReady)) {
+                Text("Все доступные сборки установлены", style = MaterialTheme.typography.bodyMedium)
+            }
+            if (recognition && ultraReady && gigaFiles.entries
+                    .filter { NeuralVariant.GigaCtc.unavailableReason(it.key) == null }.all { it.value.installed }) {
+                Text("Все доступные сборки установлены", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text(task.title) },
+            navigationIcon = {
+                if (back != null) IconButton(onClick = back) { Icon(Ic.Back, "Назад") }
+            },
+            windowInsets = WindowInsets(0, 0, 0, 0),
+        )
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
+            Column(
+                Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = margin).padding(top = 12.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                NeuralSupporting(task.description)
+                val model = installed.firstOrNull { it.selected }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = MaterialTheme.shapes.extraLarge,
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NeuralHeading(when {
+                            model != null -> "Активная модель"
+                            installed.isEmpty() -> "Модель не установлена"
+                            else -> "Модель не выбрана"
+                        })
+                        if (model != null) {
+                            Text(model.title, style = MaterialTheme.typography.headlineSmall)
+                            NeuralSupporting("Установлена · ${model.detail}")
+                        } else {
+                            NeuralSupporting(when {
+                                installed.isNotEmpty() -> "Выберите одну из установленных сборок"
+                                portraits -> "Установите модель, чтобы убирать фон с фото"
+                                else -> "Скачайте подходящую сборку или импортируйте ZIP"
+                            })
+                        }
+                        Button(onClick = { showBuilds = true }, shapes = ButtonDefaults.shapesFor(40.dp)) {
+                            Text(if (model == null) "Выбрать модель" else "Все сборки")
+                        }
+                        runProgress?.let {
+                            LinearProgressIndicator(progress = { it.toFloat() / 100 }, modifier = Modifier.fillMaxWidth())
+                            NeuralSupporting("Обработка трека · $it%")
+                        }
+                        downloadProgress.forEach { NeuralDownloadProgress(it.first, it.second) }
+                        downloadStatus?.let { NeuralSupporting(it) }
+                    }
+                }
+                if (!recognition && model != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val manual = active == ULTRA_NAME || active == ECHORA_NAME
+                        NeuralHeading(when {
+                            portraits -> "Обработка портретов"
+                            manual -> "Разметка по запросу"
+                            else -> "Автоматическая разметка"
+                        })
+                        NeuralSupporting(when {
+                            portraits -> "Настройте портреты на экране волны"
+                            manual -> "Запустите разметку готового текста из меню трека"
+                            else -> "Настройте разметку треков без LRC"
+                        })
+                        if (!manual) {
+                            val checked = if (portraits) portraitEnabled else auto
+                            val rowColor = MaterialTheme.colorScheme.surfaceContainerLow
+                            SegmentedListItem(
+                                checked = checked,
+                                onCheckedChange = if (portraits) app::setArtistCutout else app::setSyllaAuto,
+                                modifier = Modifier.semantics { role = Role.Switch },
+                                shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+                                colors = ListItemDefaults.colors(
+                                    containerColor = rowColor,
+                                    selectedContainerColor = rowColor,
+                                    selectedContentColor = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                trailingContent = { Switch(checked = checked, onCheckedChange = null) },
+                            ) { Text(if (portraits) "Убирать фон" else "Размечать автоматически") }
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NeuralHeading("Результаты")
+                    SegmentedListItem(
+                        onClick = {
+                            if (portraits) results = resultGroup else chooseResultGroup = true
+                        },
+                        shapes = ListItemDefaults.segmentedShapes(index = 0, count = 1),
+                        leadingContent = { Icon(Ic.Library, null) },
+                        supportingContent = {
+                            Text(if (portraits) "Просмотр обработанных фото" else "Просмотр и удаление сохранённых текстов")
+                        },
+                    ) { Text(if (portraits) "Сохранённые портреты" else "Сохранённые тексты") }
+                }
+            }
+        }
+    }
+    if (showBuilds) {
+        ModalBottomSheet(
+            onDismissRequest = { showBuilds = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                Modifier.align(Alignment.CenterHorizontally).widthIn(max = 420.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                if (downloadProgress.isNotEmpty() || downloadStatus != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        downloadProgress.forEach { NeuralDownloadProgress(it.first, it.second) }
+                        downloadStatus?.let { NeuralSupporting(it) }
+                    }
+                }
+                if (installed.isNotEmpty()) localModule()
+                downloadModule()
+            }
+        }
+    }
+    if (chooseResultGroup) {
+        ModalBottomSheet(onDismissRequest = { chooseResultGroup = false }) {
+            Column(
+                Modifier.align(Alignment.CenterHorizontally).widthIn(max = 420.dp).fillMaxWidth().padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NeuralHeading("Сохранённые тексты")
+                NeuralSupporting("Выберите модель, чтобы посмотреть её результаты")
+                val groups = if (recognition) listOf(resultGroup, NeuralResultGroup.Ultra)
+                    else listOf(resultGroup, NeuralResultGroup.Ultra, NeuralResultGroup.Echora)
+                groups.forEachIndexed { index, group ->
+                    SegmentedListItem(
+                        onClick = { chooseResultGroup = false; results = group },
+                        shapes = ListItemDefaults.segmentedShapes(index = index, count = groups.size),
+                    ) { Text(group.title) }
+                }
+            }
+        }
+    }
+    results?.let { NeuralResultsSheet(app, it) { results = null } }
+}
+
+@Composable
+private fun DownloadNeuralRow(
+    title: String, accelerator: String, bytes: Long, enabled: Boolean, download: () -> Unit, importZip: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.large,
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            NeuralSupporting("$accelerator · ${neuralBuildSize(bytes)}")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = download, enabled = enabled) { Text("Скачать") }
+                TextButton(onClick = importZip, enabled = enabled) { Text("Импорт ZIP") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteNeuralBuild(name: String, enabled: Boolean, delete: () -> Unit) {
+    var confirming by remember(name) { mutableStateOf(false) }
+    TextButton(onClick = { confirming = true }, enabled = enabled) {
+        Text("Удалить сборку", color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified)
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Удалить сборку?") },
+            text = { Text("$name. Сборку можно будет скачать заново.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    delete()
+                }, enabled = enabled) {
+                    Text("Удалить", color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Отмена") } },
+        )
+    }
+}
+
+@Composable
+private fun NeuralDownloadProgress(received: Long, total: Long) {
+    val known = total > 0L
+    LinearProgressIndicator(progress = { if (known) (received.toFloat() / total).coerceIn(0f, 1f) else 0f }, modifier = Modifier.fillMaxWidth())
+    Text(if (known) "${neuralBuildSize(received)} из ${neuralBuildSize(total)} · ${(received * 100 / total).toInt()}%" else "Загрузка модели…",
+        style = MaterialTheme.typography.bodyMedium)
+}
+
+private fun neuralBuildSize(bytes: Long): String {
+    val gigabytes = bytes >= 1_000_000_000L
+    val unit = if (gigabytes) "ГБ" else "МБ"
+    val divisor = if (gigabytes) 1_000_000_000.0 else 1_000_000.0
+    val size = java.text.NumberFormat.getNumberInstance().apply {
+        maximumFractionDigits = if (gigabytes) 2 else 0
+    }.format(bytes / divisor)
+    return "$size $unit"
 }
 
 @Composable
@@ -2797,15 +3470,22 @@ fun TrackMenu(app: YaApp, nav: Nav) {
     val m = nav.menu ?: return
     val likes by app.likes.collectAsStateWithLifecycle()
     val lyr by app.lyrics.collectAsStateWithLifecycle()
+    val player by app.state.collectAsStateWithLifecycle()
     val hasLyrics = lyr?.let { it.trackId == m.track.id && it.lyrics != null } == true
+    val plainLyrics = lyr?.let { it.trackId == m.track.id && it.lyrics?.synced == false } == true
+    val neural = neuralTaskSelection(app)
+    val isCurrentTrack = player?.track?.id == m.track.id
     val liked = remember(likes, m.track.id) { likes.any { it.id == m.track.id } }
     val t = m.track
+    val results by app.neuralLyricsResults.collectAsStateWithLifecycle()
+    var confirmDelete by remember(t.id) { mutableStateOf(false) }
+    LaunchedEffect(t.id) { app.core.requestNeuralLyricsResults(t.id) }
     ModalBottomSheet(
         onDismissRequest = { nav.menu = null },
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
     ) {
-        Column(Modifier.padding(bottom = 24.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Row(Modifier.padding(horizontal = 24.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Art(app, t.thumb, Modifier.size(56.dp), corner = 16.dp)
                 Spacer(Modifier.width(14.dp))
@@ -2842,10 +3522,43 @@ fun TrackMenu(app: YaApp, nav: Nav) {
                 shareText(ctx, if (t.albumId != null) "/album/${t.albumId}/track/${t.id}" else "/track/${t.id}"); close()
             }
             if (hasLyrics) MenuItem(Ic.Lyrics, "Текст песни целиком") { close(); nav.lyrics = true }
+            MenuItem(Ic.Lyrics, "Распознать текст", trailing = {
+                Text(neural.recognition ?: "Модель не выбрана", style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }) {
+                app.transcribeLyrics(m.source, m.index.toUInt()); close()
+            }
+            if (plainLyrics && isCurrentTrack ||
+                (neural.alignment == ULTRA_NAME || neural.alignment == ECHORA_NAME) && (!isCurrentTrack || hasLyrics)) {
+                MenuItem(Ic.Lyrics, "Разметить текст", trailing = {
+                    Text(neural.alignment ?: "Модель не выбрана", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }) {
+                    app.alignLyrics(m.source, m.index.toUInt(), t.id); close()
+                }
+            }
+            if (!results[t.id.substringBefore(':')].isNullOrEmpty()) {
+                MenuItem(Ic.Close, "Удалить результаты моделей") { confirmDelete = true }
+            }
             if (m.hidden) MenuItem(Ic.Dislike, "Вернуть в рекомендации") {
                 app.core.undislikeFrom(m.source, m.index.toUInt()); app.undisliked.add(t.id); close()
             }
         }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Удалить результаты моделей?") },
+            text = { Text("Распознанный текст и таймкоды трека «${t.title}» будут удалены с устройства для всех моделей.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    nav.menu = null
+                    app.core.deleteAllNeuralLyrics(t.id)
+                }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Отмена") } },
+        )
     }
 }
 
@@ -3044,7 +3757,13 @@ fun LyricsSheet(app: YaApp, nav: Nav) {
 }
 
 @Composable
-private fun MenuItem(icon: ImageVector, text: String, lead: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
+private fun MenuItem(
+    icon: ImageVector,
+    text: String,
+    lead: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -3056,7 +3775,11 @@ private fun MenuItem(icon: ImageVector, text: String, lead: (@Composable () -> U
             Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
         }
         Spacer(Modifier.width(18.dp))
-        Text(text, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (trailing != null) {
+            Spacer(Modifier.width(10.dp))
+            trailing()
+        }
     }
 }
 

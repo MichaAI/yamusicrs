@@ -6,6 +6,10 @@
 //! сбивают таймер.
 
 pub mod bit_perfect;
+#[cfg(target_os = "android")]
+mod priority;
+#[cfg(target_os = "android")]
+pub use priority::background_work_priority;
 mod decoder;
 pub mod dsp;
 #[cfg(feature = "pipewire")]

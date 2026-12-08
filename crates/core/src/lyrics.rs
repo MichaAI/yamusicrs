@@ -96,7 +96,7 @@ pub async fn load(
     let lrc = |s: &str| matches!(Lyrics::parse_lrc(s), Lyrics::Synced(_));
     let raw = match (embedded, client) {
         (Some(s), c) if !sync || c.is_none() || lrc(&s) => Some(s),
-        (_, Some(c)) => c.lyrics(&id, sync).await.ok(),
+        (embedded, Some(c)) => c.lyrics(&id, sync).await.ok().or(embedded),
         (e, None) => e,
     };
     let lyrics = raw

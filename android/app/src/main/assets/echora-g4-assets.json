@@ -1,0 +1,38 @@
+{
+  "audio--2-0-1250-g4.tflite": {
+    "bytes": 268479552,
+    "sha256": "0485d5cca634d6b5fb3d6a13affde8f10973b5a3b0a7011a782260794340ff01"
+  },
+  "audio-0-4-1250-g4.tflite": {
+    "bytes": 106912448,
+    "sha256": "dff9f52de06d9d82562a2f69bef390b4e1ffbea5f99e3985953b945eedae1598"
+  },
+  "audio-12-16-1250-g4.tflite": {
+    "bytes": 106912448,
+    "sha256": "befa94dc9a78c17907c3e0ed178b8bae61349678fa2d51002254a8e95d0c587c"
+  },
+  "audio-16-20-1250-g4.tflite": {
+    "bytes": 106912448,
+    "sha256": "09a676a23322496026266ddab2a33985ddb5ddb3644da8a0d43a9b2ce4a454a2"
+  },
+  "audio-20-24-1250-g4.tflite": {
+    "bytes": 107183488,
+    "sha256": "0f3923c054a940bce93bb3cc179ce65601aa240da5ace9408b70a3c16011ac3b"
+  },
+  "audio-4-8-1250-g4.tflite": {
+    "bytes": 106912448,
+    "sha256": "5e259534d9b43f876a63519d544cb2b6d2f47d7b2c95b3d930d5434d54a0e3b3"
+  },
+  "audio-8-12-1250-g4.tflite": {
+    "bytes": 106912448,
+    "sha256": "f1e44ae26f58f8d8907f2e30f1a982d4dc653c46f216f38a6ef8e2d33c8e4d6b"
+  },
+  "audio--3-0-125-g4.tflite": {
+    "bytes": 10259920,
+    "sha256": "7d2f8c78550940ca78e712c74ff24089041d97f172b05fae6908349971c6f4a3"
+  },
+  "text-float-1250-128-g4.tflite": {
+    "bytes": 88875904,
+    "sha256": "a9d1b2d8f8f297cbfa7a01810f79bc17fd0dfd4a61100f209e108389d909e1e5"
+  }
+}

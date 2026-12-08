@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "version": 2,
+  "revision": "3f3a75c0210a84aa722011ff20b253f0f2e3414e",
+  "batch_size": 4,
+  "assets": [
+    {
+      "name": "part-0.tflite",
+      "bytes": 322982448,
+      "sha256": "43706c9b94c465ecded402ca2b7a9068341b51c5f38f37c5b4b526c2c786703c"
+    },
+    {
+      "name": "part-1.tflite",
+      "bytes": 322575728,
+      "sha256": "4bc812e95019be2b63e6939c6cf2b6c707be9d6a582e2c9642c3cb0c2981f284"
+    },
+    {
+      "name": "part-2.tflite",
+      "bytes": 322575728,
+      "sha256": "b2c9b4c9440362f340ad599c4eca1a9675abbc4344ed8395c23a36ef4484cead"
+    },
+    {
+      "name": "part-3.tflite",
+      "bytes": 324508976,
+      "sha256": "77bba805fe01343b514ad7c3374b6a1de2bbc73003d177e32e3fa480ad6e6eeb"
+    },
+    {
+      "name": "position-matrix.fp16",
+      "bytes": 52384960,
+      "sha256": "c50a9d6563e5a3b8fe8a2949160fb7b1074246c47a64bf1b2f6112cacf6b4ead"
+    },
+    {
+      "name": "vocab.json",
+      "bytes": 12488,
+      "sha256": "2d9fa2ffb8a0b24ddc33cd30b6a7217dcda08a0a55115d50df9cd9ee23aae6ff"
+    }
+  ]
+}

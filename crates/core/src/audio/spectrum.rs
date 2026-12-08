@@ -115,6 +115,8 @@ impl Spectrum {
         let stream = state.stream;
         let spectrum = self.clone();
         let worker = match thread::Builder::new().name("spectrum".into()).spawn(move || {
+            #[cfg(target_os = "android")]
+            super::priority::background_work_priority();
             spectrum.run(
                 consumer,
                 stream,

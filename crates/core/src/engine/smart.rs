@@ -78,6 +78,15 @@ impl Allowed {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkDownload {
+    pub key: String,
+    pub title: String,
+    pub total: usize,
+    pub downloaded: usize,
+    pub failed: usize,
+}
+
 impl Engine {
     /// Раз в минуту: не пора ли спросить сервер.
     pub(super) fn smart_tick(&mut self) {
@@ -108,43 +117,46 @@ impl Engine {
         }
     }
 
-    /// Скачать треки (плейлист целиком) в библиотеку. Идёт в фоне по одному; прогресс видно по росту
-    /// числа скачанных, итог — тостом. Недоступные и уже скачанные пропускаются.
-    pub fn download_tracks(&mut self, tracks: Vec<crate::api::Track>) {
+    /// Скачать треки списка в фоне. Недоступные и уже скачанные пропускаются.
+    pub fn download_tracks(&mut self, key: String, title: String, tracks: Vec<crate::api::Track>) {
         let Some(fetcher) = self.fetcher.clone().filter(|_| !self.offline) else {
             self.toast_err("Без сети скачивать нельзя".into());
             return;
         };
-        if self.bulk_running {
+        if self.bulk_download.is_some() {
             self.toast("Скачивание уже идёт".into());
             return;
         }
+        let total = tracks.iter().filter(|track| track.available).count();
         let want: Vec<_> = tracks.into_iter().filter(|t| t.available && !self.library.contains(&t.id)).collect();
         if want.is_empty() {
             self.toast("Всё уже скачано".into());
             return;
         }
-        self.bulk_running = true;
+        let already_downloaded = total - want.len();
+        self.bulk_download = Some(BulkDownload { key, title, total, downloaded: already_downloaded, failed: 0 });
         self.toast(format!("Скачиваю {} тр.", want.len()));
-        let (q, tx) = (self.quality(), self.tx.clone());
+        let (q, tx, library) = (self.quality(), self.tx.clone(), self.library.clone());
         tokio::spawn(async move {
-            let (mut ok, mut failed) = (0, 0);
+            let (mut ok, mut already_saved, mut failed) = (0, already_downloaded, 0);
             for t in &want {
                 match fetcher.save(t, q).await {
                     Ok(true) => ok += 1,
-                    Ok(false) => {}
+                    Ok(false) if library.contains(&t.id) => already_saved += 1,
+                    Ok(false) => failed += 1,
                     Err(e) => {
                         failed += 1;
                         tracing::warn!("скачивание {}: {e:#}", t.id);
                     }
                 }
+                let _ = tx.send(Msg::BulkProgress { downloaded: ok + already_saved, failed });
             }
             let _ = tx.send(Msg::BulkDone { ok, failed });
         });
     }
 
     pub(super) fn on_bulk_done(&mut self, ok: usize, failed: usize) {
-        self.bulk_running = false;
+        self.bulk_download = None;
         if failed > 0 {
             self.toast_err(format!("Скачано {ok}, не вышло {failed}"));
         } else {

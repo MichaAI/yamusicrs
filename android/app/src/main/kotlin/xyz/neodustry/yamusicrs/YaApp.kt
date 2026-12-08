@@ -8,6 +8,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import java.io.File
 import java.net.URL
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,11 +24,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.yamusic_android.Core
 import uniffi.yamusic_android.CoreListener
+import uniffi.yamusic_android.GigaOutput
 import uniffi.yamusic_android.LyricsData
+import uniffi.yamusic_android.Source
 import uniffi.yamusic_android.Page
 import uniffi.yamusic_android.PlayerState
 import uniffi.yamusic_android.PlaylistItem
 import uniffi.yamusic_android.SettingsData
+import uniffi.yamusic_android.SyllaOutput
 import uniffi.yamusic_android.ToastAction
 import uniffi.yamusic_android.TrackItem
 import uniffi.yamusic_android.UpcomingItem
@@ -52,8 +57,347 @@ fun ylog(text: String) {
     YaApp.instance?.takeIf { it.ready }?.core?.log(text)
 }
 
+internal val SYLLA_VARIANTS = listOf(NeuralVariant.SyllaSingle, NeuralVariant.SyllaBatch, NeuralVariant.SyllaCpu, NeuralVariant.SyllaGpu)
+
 /** Ядро на весь процесс: его делят экран и медиасервис. Колбэки приходят из потока движка. */
 class YaApp : Application(), CoreListener {
+    internal val deletingNeuralModel = MutableStateFlow(false)
+    val artistCutoutEnabled = MutableStateFlow(false)
+    val artistCutoutDownload = MutableStateFlow<Pair<Long, Long>?>(null)
+    internal val artistAccelerator = MutableStateFlow(defaultAccelerator())
+    internal val artistModel = MutableStateFlow(NeuralVariant.Modnet)
+    internal val tensorPackageDownload = MutableStateFlow<Pair<NeuralVariant, Pair<Long, Long>>?>(null)
+    internal val ppReady = MutableStateFlow(false)
+    internal val echoraReady = MutableStateFlow(false)
+    internal val preferEchora = MutableStateFlow(false)
+    private val echoraPackage by lazy {
+        TensorModelPackage(this, "echora-kara-g4", "echora-g4-assets.json",
+            "https://huggingface.co/MichaaAI/echora-kara-300m-litert-g4/resolve/c4002b35ce0a131238335319126aeddfccc20b61/echora-kara-g4.zip")
+    }
+    private val echoraRunner by lazy { EchoraKara(this, echoraPackage) }
+    internal val echoraBytes get() = echoraPackage.bytes
+    internal val ppMattingBytes get() = artistCutout.ppWeights.bytes
+
+    private val artistCutout by lazy { ArtistCutout(this) }
+
+    internal fun selectArtistAccelerator(accelerator: NeuralAccelerator) {
+        if (deletingNeuralModel.value || artistCutoutDownload.value != null ||
+            NeuralVariant.Modnet.unavailableReason(accelerator) != null) return
+        artistAccelerator.value = accelerator
+        artistModel.value = NeuralVariant.Modnet
+        prefs().edit().putString("artist_accelerator", accelerator.name).remove("artist_pp_matting").apply()
+    }
+
+    internal fun selectPpMatting() {
+        if (deletingNeuralModel.value || artistCutoutDownload.value != null ||
+            tensorPackageDownload.value != null || !ppReady.value) return
+        artistModel.value = NeuralVariant.PpMatting
+        prefs().edit().putBoolean("artist_pp_matting", true).apply()
+    }
+
+    private fun useEchoraAlignment() = echoraReady.value && preferEchora.value
+
+    internal fun selectEchora() {
+        if (!echoraReady.value || deletingNeuralModel.value || ultraProgress.value != null ||
+            syllaProgress.value != null || syllaDownloading.value || ultraImport.value != null ||
+            tensorPackageDownload.value != null) return
+        preferEchora.value = true
+        prefs().edit().putBoolean("alignment_echora", true).apply()
+        syncAutoAlignment()
+    }
+
+    internal fun installTensorPackage(variant: NeuralVariant, uri: android.net.Uri? = null) {
+        if (!tensorG4Supported || deletingNeuralModel.value || tensorPackageDownload.value != null) return
+        val pack = if (variant == NeuralVariant.Echora) echoraPackage else artistCutout.ppWeights
+        if (pack.installed()) return
+        tensorPackageDownload.value = variant to (0L to pack.bytes)
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    pack.install(uri) { tensorPackageDownload.value = variant to (it to pack.bytes) }
+                }
+                (if (variant == NeuralVariant.Echora) echoraReady else ppReady).value = true
+                toast.value = UiToast("${variant.title} установлена", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast("Не удалось установить ${variant.title}: ${e.message}", true)
+            } finally {
+                tensorPackageDownload.value = null
+            }
+        }
+    }
+
+    internal fun deleteTensorPackage(variant: NeuralVariant) {
+        if (deletingNeuralModel.value || tensorPackageDownload.value != null ||
+            (variant == NeuralVariant.Echora && ultraProgress.value != null)) return
+        deletingNeuralModel.value = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (variant == NeuralVariant.Echora) {
+                        synchronized(echoraRunner) { echoraPackage.delete() }
+                    } else {
+                        artistCutout.deletePpMatting()
+                    }
+                }
+                if (variant == NeuralVariant.Echora) {
+                    echoraReady.value = false
+                    preferEchora.value = false
+                    prefs().edit().remove("alignment_echora").apply()
+                } else {
+                    ppReady.value = false
+                    if (artistModel.value == NeuralVariant.PpMatting) {
+                        artistModel.value = NeuralVariant.Modnet
+                        prefs().edit().remove("artist_pp_matting").apply()
+                        if (!artistCutout.weights(artistAccelerator.value).installed()) {
+                            artistCutoutEnabled.value = false
+                        }
+                    }
+                }
+                toast.value = UiToast("Сборка удалена", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast("Не удалось удалить сборку: ${e.message}", true)
+            } finally {
+                deletingNeuralModel.value = false
+                if (variant == NeuralVariant.Echora) syncAutoAlignment()
+            }
+        }
+    }
+
+    internal fun downloadArtistCutout(accelerator: NeuralAccelerator) = installArtistCutout(accelerator, null)
+
+    internal fun importArtistCutout(accelerator: NeuralAccelerator, archive: android.net.Uri) =
+        installArtistCutout(accelerator, archive)
+
+    private fun installArtistCutout(accelerator: NeuralAccelerator, archive: android.net.Uri?) {
+        if (deletingNeuralModel.value || artistCutoutDownload.value != null ||
+            NeuralVariant.Modnet.unavailableReason(accelerator) != null) return
+        val weights = artistCutout.weights(accelerator)
+        if (weights.installed()) return
+        artistCutoutDownload.value = 0L to weights.size
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val progress = { bytes: Long -> artistCutoutDownload.value = bytes to weights.size }
+                    installWeights(weights, archive, progress)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast("Не удалось установить MODNet: ${e.message}", true)
+            } finally {
+                artistCutoutDownload.value = null
+            }
+        }
+    }
+
+    fun setArtistCutout(enabled: Boolean) {
+        if (deletingNeuralModel.value || artistCutoutDownload.value != null || tensorPackageDownload.value != null) return
+        val installed = if (artistModel.value == NeuralVariant.PpMatting) ppReady.value
+            else artistCutout.weights(artistAccelerator.value).installed()
+        artistCutoutEnabled.value = enabled && installed
+        prefs().edit().putBoolean("artist_cutout", enabled).apply()
+    }
+
+    internal suspend fun cutoutArtist(
+        artistId: String, name: String, url: String, image: android.graphics.Bitmap, accelerator: NeuralAccelerator,
+        model: NeuralVariant,
+    ): android.graphics.Bitmap = artistCutout.render(artistId, name, url, image, accelerator, model)
+
+    internal val neuralPortraits get() = artistCutout.portraits
+
+    internal fun deleteNeuralPortrait(key: String) {
+        scope.launch {
+            try {
+                artistCutout.deletePortrait(key)
+                toast.value = UiToast("Портрет удалён", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast(e.message ?: "Не удалось удалить портрет", true)
+            }
+        }
+    }
+
+    private val gigaAm by lazy { GigaAm(this) }
+    private val ultraModel by lazy { UltraModel(this) }
+    private val ultraRunner by lazy { UltraRunner(this, ultraModel) }
+    internal val ultraReady = MutableStateFlow(false)
+    internal val preferUltraRecognition = MutableStateFlow(false)
+    internal val preferUltraAlignment = MutableStateFlow(false)
+
+    private fun useUltraRecognition() = ultraReady.value && (preferUltraRecognition.value || !gigaReady.value)
+    private fun useUltraAlignment() = ultraReady.value && (preferUltraAlignment.value || !syllaAotReady.value)
+
+    internal fun chooseRecognition(ultra: Boolean, accelerator: NeuralAccelerator) {
+        if (deletingNeuralModel.value || gigaDownload.value != null || gigaProgress.value != null || ultraProgress.value != null) return
+        if (ultra) {
+            if (!ultraReady.value) return
+        } else {
+            if (NeuralVariant.GigaCtc.unavailableReason(accelerator) != null || !gigaAm.weights(accelerator).installed()) return
+            selectGigaAccelerator(accelerator)
+        }
+        preferUltraRecognition.value = ultra
+        prefs().edit().putBoolean("recognition_ultra", ultra).apply()
+    }
+
+    internal fun chooseAlignment(ultra: Boolean, variant: NeuralVariant) {
+        if (deletingNeuralModel.value || syllaDownloading.value || syllaProgress.value != null || ultraProgress.value != null) return
+        if (ultra) {
+            if (!ultraReady.value) return
+        } else {
+            if (variant !in SYLLA_VARIANTS || variant.unavailableReason(variant.accelerators.single()) != null ||
+                syllaModels.installedBuild(variant) == null) return
+            selectSyllaVariant(variant)
+        }
+        preferUltraAlignment.value = ultra
+        preferEchora.value = false
+        prefs().edit().putBoolean("alignment_ultra", ultra).remove("alignment_echora").apply()
+        syncAutoAlignment()
+        scheduleAutoAlignment()
+    }
+
+    private fun syncAutoAlignment() {
+        if (ready) {
+            val echora = useEchoraAlignment()
+            core.preferEchoraKara(echora)
+            core.setSyllaAuto(syllaAuto.value && syllaAotReady.value && !useUltraAlignment() && !echora)
+        }
+    }
+    internal val ultraBytes get() = ultraModel.bytes
+    internal val ultraImport = MutableStateFlow<Long?>(null)
+    internal val ultraProgress = MutableStateFlow<UInt?>(null)
+
+    internal fun importUltra(uri: android.net.Uri) = installUltra(uri)
+
+    internal fun downloadUltra() = installUltra(null)
+
+    private fun installUltra(uri: android.net.Uri?) {
+        if (ultraImport.value != null || ultraProgress.value != null) return
+        ultraImport.value = 0L
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (uri == null) ultraModel.download { ultraImport.value = it }
+                    else ultraModel.install(uri) { ultraImport.value = it }
+                }
+                toast.value = UiToast("Parakeet Ultra установлен", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast(e.message ?: "Не удалось установить Parakeet Ultra", true)
+            } finally {
+                ultraReady.value = ultraModel.installed()
+                syncAutoAlignment()
+                ultraImport.value = null
+            }
+        }
+    }
+
+    internal fun deleteUltra() {
+        if (ultraImport.value != null || ultraProgress.value != null || deletingNeuralModel.value) return
+        deletingNeuralModel.value = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { ultraModel.delete() }
+                toast.value = UiToast("Сборка удалена", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast(e.message ?: "Не удалось удалить Parakeet Ultra", true)
+            } finally {
+                ultraReady.value = ultraModel.installed()
+                syncAutoAlignment()
+                deletingNeuralModel.value = false
+            }
+        }
+    }
+
+    internal fun runUltraFrom(source: Source, index: UInt, align: Boolean) {
+        if (!ultraReady.value || ultraImport.value != null || deletingNeuralModel.value || ultraProgress.value != null) return
+        core.runParakeetUltra(source, index, align)
+    }
+    internal val gigaAccelerator = MutableStateFlow(defaultAccelerator())
+    val gigaReady = MutableStateFlow(false)
+    val gigaDownload = MutableStateFlow<Pair<Long, Long>?>(null)
+    val gigaProgress = MutableStateFlow<UInt?>(null)
+    val syllaProgress = MutableStateFlow<UInt?>(null)
+    val neuralLyricsResults = MutableStateFlow<Map<String, Set<uniffi.yamusic_android.NeuralLyricsKind>>>(emptyMap())
+    internal val neuralCatalogVersion = MutableStateFlow(0L)
+    internal val neuralTrackCatalog = MutableStateFlow<Pair<ULong, List<uniffi.yamusic_android.NeuralTrackResult>>?>(null)
+    internal val neuralTrackPreview = MutableStateFlow<Pair<ULong, LyricsData?>?>(null)
+    internal fun gigaBuildFiles() = NeuralVariant.GigaCtc.accelerators.associateWith {
+        gigaAm.weights(it).buildFiles()
+    }
+
+    internal fun portraitBuildFiles() = NeuralVariant.Modnet.accelerators.associateWith {
+        artistCutout.weights(it).buildFiles()
+    }
+
+    internal fun syllaBuildFiles() = syllaModels.buildFiles()
+
+    internal fun deleteNeuralModel(variant: NeuralVariant, accelerator: NeuralAccelerator) {
+        if (deletingNeuralModel.value) return
+        val busy = when (variant) {
+            NeuralVariant.GigaCtc -> gigaDownload.value != null || gigaProgress.value != null
+            NeuralVariant.Modnet -> artistCutoutDownload.value != null
+            else -> syllaDownloading.value || syllaProgress.value != null
+        }
+        if (busy) return
+        val isSylla = variant in SYLLA_VARIANTS
+        deletingNeuralModel.value = true
+        if (isSylla && ready) core.setSyllaAuto(false)
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    when (variant) {
+                        NeuralVariant.GigaCtc -> gigaAm.delete(accelerator)
+                        NeuralVariant.Modnet -> artistCutout.delete(accelerator)
+                        else -> synchronized(syllaRunner) { syllaModels.delete(variant) }
+                    }
+                }
+                toast.value = UiToast("Сборка удалена", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast("Не удалось удалить сборку: ${e.message}", true)
+            } finally {
+                try {
+                    when (variant) {
+                        NeuralVariant.GigaCtc -> gigaReady.value = gigaAm.weights(gigaAccelerator.value).installed()
+                        NeuralVariant.Modnet -> if (artistModel.value == NeuralVariant.Modnet &&
+                            !artistCutout.weights(artistAccelerator.value).installed()) {
+                            artistCutoutEnabled.value = false
+                            prefs().edit().putBoolean("artist_cutout", false).apply()
+                        }
+                        else -> {
+                            syllaDownloadStatus.value = null
+                            refreshSyllaModelStatus()
+                        }
+                    }
+                } finally {
+                    deletingNeuralModel.value = false
+                    if (isSylla) syncAutoAlignment()
+                }
+            }
+        }
+    }
+
+    private val syllaRunner by lazy { SyllaRunner(this) }
+    internal val syllaVariant = MutableStateFlow(if (tensorG4Supported) NeuralVariant.SyllaSingle else NeuralVariant.SyllaCpu)
+    private val syllaModels by lazy {
+        val manifests = listOf("sylla-g4-single-window.json", "sylla-g4-batch-four.json", "sylla-cpu.json", "sylla-gpu.json")
+            .associate { filename ->
+                val manifest = assets.open(filename).bufferedReader().use { SyllaModels.Manifest(it.readText()) }
+                manifest.variant to manifest
+            }
+        SyllaModels(File(filesDir, "models/sylla-600m-litert-g4"), manifests)
+    }
+    private val lyricsLock = Any()
+    private var preparedLyrics: TrackLyrics? = null
     val state = MutableStateFlow<PlayerState?>(null)
     val likes = MutableStateFlow<List<TrackItem>>(emptyList())
     val queue = MutableStateFlow<Pair<String, List<TrackItem>>>("" to emptyList())
@@ -64,6 +408,13 @@ class YaApp : Application(), CoreListener {
     /** Свои плейлисты и «Настроили для вас». */
     val playlists = MutableStateFlow<Pair<List<PlaylistItem>, List<PlaylistItem>>>(emptyList<PlaylistItem>() to emptyList())
     val settings = MutableStateFlow<SettingsData?>(null)
+    val syllaAotReady = MutableStateFlow(false)
+    val syllaModelVersion = MutableStateFlow<Int?>(null)
+    val syllaDownloadStatus = MutableStateFlow<String?>(null)
+    val syllaDownloadProgress = MutableStateFlow<Pair<Long, Long>?>(null)
+    val syllaDownloading = MutableStateFlow(false)
+    val syllaAuto = MutableStateFlow(false)
+    val lyricWordHighlight = MutableStateFlow(true)
     /** Исполнитель играющего трека: фото и ближайший концерт (для экрана волны). */
     val artist = MutableStateFlow<uniffi.yamusic_android.ArtistCard?>(null)
     /** Страница «Новые релизы» вкладки «Новинки» (запрашивается один раз). */
@@ -148,9 +499,14 @@ class YaApp : Application(), CoreListener {
 
     /** id скачанных треков (без суффикса альбома). */
     var downloaded by androidx.compose.runtime.mutableStateOf<Set<String>>(emptySet())
+    internal val collectionDownload = MutableStateFlow<uniffi.yamusic_android.CollectionDownload?>(null)
 
     override fun onDownloaded(ids: List<String>) {
         downloaded = ids.toHashSet()
+    }
+
+    override fun onBulkDownload(progress: uniffi.yamusic_android.CollectionDownload?) {
+        collectionDownload.value = progress
     }
 
     fun isDownloaded(id: String) = id.substringBefore(':') in downloaded
@@ -212,7 +568,26 @@ class YaApp : Application(), CoreListener {
         // Палитра прошлого запуска — сразу: тема не перекрашивается на глазах, пока грузится обложка.
         loadPalette()?.let { palette.value = it }
         loadExportPrefs()
+        artistAccelerator.value = readAccelerator("artist_accelerator", NeuralVariant.Modnet)
+        ppReady.value = tensorG4Supported && artistCutout.ppWeights.installed()
+        echoraReady.value = tensorG4Supported && echoraPackage.installed()
+        if (ppReady.value && prefs().getBoolean("artist_pp_matting", false)) artistModel.value = NeuralVariant.PpMatting
+        preferEchora.value = prefs().getBoolean("alignment_echora", false)
+        gigaAccelerator.value = readAccelerator("giga_accelerator", NeuralVariant.GigaCtc)
+        gigaReady.value = gigaAm.weights(gigaAccelerator.value).installed()
+        preferUltraRecognition.value = prefs().getBoolean("recognition_ultra", false)
+        preferUltraAlignment.value = prefs().getBoolean("alignment_ultra", false)
+        ultraReady.value = tensorG4Supported && ultraModel.installed()
+        if (prefs().getBoolean("artist_cutout", false)) setArtistCutout(true)
+        syllaAuto.value = prefs().getBoolean("lyric_alignment_auto", false)
+        lyricWordHighlight.value = prefs().getBoolean("lyric_word_highlight", true)
+        val currentVariant = prefs().getString("sylla_variant", null)
+        NeuralVariant.entries.find { it.name == currentVariant && it in SYLLA_VARIANTS }?.let {
+            if (it.unavailableReason(it.accelerators.single()) == null) syllaVariant.value = it
+        }
+        refreshSyllaModelStatus()
         core = Core(filesDir.absolutePath, cacheDir.absolutePath, music.absolutePath, name, this)
+        syncAutoAlignment()
         watchNetwork()
         scope.launch {
             state.map { it?.track?.cover }.distinctUntilChanged().collectLatest { url ->
@@ -229,6 +604,169 @@ class YaApp : Application(), CoreListener {
     }
 
     private fun prefs() = getSharedPreferences("ui", MODE_PRIVATE)
+
+    private fun defaultAccelerator() = if (tensorG4Supported) NeuralAccelerator.Tpu else NeuralAccelerator.Cpu
+
+    private fun readAccelerator(key: String, model: NeuralVariant): NeuralAccelerator {
+        val stored = prefs().getString(key, null)
+        return NeuralAccelerator.entries.find { it.name == stored && model.unavailableReason(it) == null }
+            ?: defaultAccelerator()
+    }
+
+    private fun refreshSyllaModelStatus(): SyllaModels.Manifest? {
+        val installed = syllaModels.selectInstalled(syllaVariant.value)
+        syllaAotReady.value = installed != null
+        syllaModelVersion.value = installed?.version
+        return installed
+    }
+
+    internal fun selectSyllaVariant(variant: NeuralVariant) {
+        if (deletingNeuralModel.value || syllaDownloading.value || syllaProgress.value != null || variant !in SYLLA_VARIANTS ||
+            variant.unavailableReason(variant.accelerators.single()) != null) return
+        syllaVariant.value = variant
+        prefs().edit().putString("sylla_variant", variant.name).apply()
+        syllaDownloadStatus.value = null
+        runCatching { refreshSyllaModelStatus() }.onFailure {
+            syllaAotReady.value = false
+            syllaModelVersion.value = null
+            syllaDownloadStatus.value = it.message
+        }
+        syncAutoAlignment()
+    }
+
+    internal fun downloadSyllaModel(variant: NeuralVariant) = installSyllaModel(variant, null)
+
+    internal fun importSyllaModel(variant: NeuralVariant, archive: android.net.Uri) = installSyllaModel(variant, archive)
+
+    private fun installSyllaModel(variant: NeuralVariant, archive: android.net.Uri?) {
+        if (deletingNeuralModel.value || syllaDownloading.value ||
+            variant !in SYLLA_VARIANTS || variant.unavailableReason(variant.accelerators.single()) != null) return
+        syllaDownloadProgress.value = null
+        syllaDownloading.value = true
+        syllaDownloadStatus.value = "Проверка сборки…"
+        scope.launch {
+            try {
+                val current = syllaVariant.value == variant
+                val updated = withContext(Dispatchers.IO) {
+                    val progress = { downloaded: Long, total: Long -> syllaDownloadProgress.value = downloaded to total }
+                    if (archive == null) {
+                        val installed = syllaModels.installedBuild(variant)
+                        val model = syllaModels.latest(variant)
+                        if (model.version <= (installed?.version ?: 0)) return@withContext false
+                        syllaModels.install(model, activateAfter = current, progress)
+                    } else {
+                        openNeuralZip(archive).use { syllaModels.importZip(variant, it, activateAfter = current, progress) }
+                    }
+                    true
+                }
+                if (current) refreshSyllaModelStatus()
+                syllaDownloadStatus.value = if (updated) "Модель установлена" else "Установлена последняя версия"
+                syncAutoAlignment()
+                if (updated && current) scheduleAutoAlignment()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                syllaDownloadStatus.value = "Не удалось установить Sylla: ${e.message ?: "неизвестная ошибка"}"
+            } finally {
+                syllaDownloading.value = false
+            }
+        }
+    }
+
+    internal fun setSyllaAuto(enabled: Boolean) {
+        if (deletingNeuralModel.value) return
+        syllaAuto.value = enabled
+        prefs().edit().putBoolean("lyric_alignment_auto", enabled).apply()
+        if (ready) {
+            syncAutoAlignment()
+            if (enabled) scheduleAutoAlignment()
+        }
+    }
+
+    private fun scheduleAutoAlignment() {
+        if (deletingNeuralModel.value || !syllaAuto.value || !syllaAotReady.value || !ready || useUltraAlignment() || useEchoraAlignment()) return
+        val current = state.value ?: return
+        current.track?.let { core.autoAlignLyrics(it.id, false) }
+        val nextIndex = current.queuePos?.toInt()?.plus(1) ?: return
+        queue.value.second.getOrNull(nextIndex)?.let { core.autoAlignLyrics(it.id, true) }
+    }
+
+    internal fun setLyricWordHighlight(enabled: Boolean) {
+        lyricWordHighlight.value = enabled
+        prefs().edit().putBoolean("lyric_word_highlight", enabled).apply()
+    }
+
+    internal fun selectGigaAccelerator(accelerator: NeuralAccelerator) {
+        if (deletingNeuralModel.value || gigaDownload.value != null || gigaProgress.value != null ||
+            NeuralVariant.GigaCtc.unavailableReason(accelerator) != null) return
+        gigaAccelerator.value = accelerator
+        gigaReady.value = gigaAm.weights(accelerator).installed()
+        prefs().edit().putString("giga_accelerator", accelerator.name).apply()
+    }
+
+    private fun openNeuralZip(uri: android.net.Uri) =
+        checkNotNull(contentResolver.openInputStream(uri)) { "Не удалось открыть ZIP" }
+
+    private fun installWeights(weights: NeuralModelFile, archive: android.net.Uri?, progress: (Long) -> Unit) {
+        if (archive == null) weights.download(progress)
+        else openNeuralZip(archive).use { weights.importZip(it, progress) }
+    }
+
+    internal fun downloadGiga(accelerator: NeuralAccelerator) = installGiga(accelerator, null)
+
+    internal fun importGiga(accelerator: NeuralAccelerator, archive: android.net.Uri) = installGiga(accelerator, archive)
+
+    private fun installGiga(accelerator: NeuralAccelerator, archive: android.net.Uri?) {
+        if (deletingNeuralModel.value || NeuralVariant.GigaCtc.unavailableReason(accelerator) != null ||
+            gigaDownload.value != null) return
+        val weights = gigaAm.weights(accelerator)
+        if (weights.installed()) return
+        gigaDownload.value = 0L to weights.size
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { installWeights(weights, archive) { gigaDownload.value = it to weights.size } }
+                gigaReady.value = gigaAm.weights(gigaAccelerator.value).installed()
+                toast.value = UiToast("Модель GigaAM установлена", false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast.value = UiToast("Не удалось установить GigaAM: ${e.message}", true)
+            } finally {
+                gigaDownload.value = null
+            }
+        }
+    }
+
+    internal fun transcribeLyrics(source: Source, index: UInt) {
+        if (deletingNeuralModel.value) return
+        if (useUltraRecognition()) {
+            runUltraFrom(source, index, align = false)
+            return
+        }
+        val accelerator = gigaAccelerator.value
+        if (!gigaReady.value) {
+            toast.value = UiToast("Выберите установленную модель в разделе «Распознавание»", true)
+            return
+        }
+        core.transcribeLyrics(source, index, accelerator == NeuralAccelerator.Tpu)
+    }
+
+    internal fun alignLyrics(source: Source, index: UInt, trackId: String) {
+        if (deletingNeuralModel.value) return
+        if (useEchoraAlignment()) {
+            core.runEchoraKara(source, index)
+            return
+        }
+        if (useUltraAlignment()) {
+            runUltraFrom(source, index, align = true)
+            return
+        }
+        if (!syllaAotReady.value) {
+            toast.value = UiToast("Выберите установленную модель в разделе «Разметка»", true)
+            return
+        }
+        core.alignLyrics(trackId)
+    }
 
     private val progressStyle by lazy {
         val saved = prefs().getString("track_progress_style", null)
@@ -285,7 +823,13 @@ class YaApp : Application(), CoreListener {
     }.getOrNull()
 
     override fun onState(state: PlayerState) {
-        this.state.value = state
+        synchronized(lyricsLock) {
+            this.state.value = state
+            preparedLyrics?.takeIf { it.trackId == state.track?.id }?.let {
+                lyrics.value = it
+                preparedLyrics = null
+            }
+        }
     }
 
     override fun onLikes(likes: List<TrackItem>) {
@@ -450,8 +994,113 @@ class YaApp : Application(), CoreListener {
     }
 
     override fun onLyrics(trackId: String, lyrics: LyricsData?) {
-        this.lyrics.value = TrackLyrics(trackId, lyrics)
+        synchronized(lyricsLock) {
+            if (state.value?.track?.id != trackId) {
+                if (preparedLyrics?.trackId != trackId) preparedLyrics = TrackLyrics(trackId, lyrics)
+                return
+            }
+            val shown = this.lyrics.value
+            if (shown?.trackId == trackId && shown.lyrics?.synced == true && lyrics?.synced != true) return
+            this.lyrics.value = TrackLyrics(trackId, lyrics)
+        }
     }
+
+    override fun onPreparedLyrics(trackId: String, lyrics: LyricsData?) {
+        synchronized(lyricsLock) {
+            if (lyrics == null) {
+                val baseId = trackId.substringBefore(':')
+                if (preparedLyrics?.trackId?.substringBefore(':') == baseId) preparedLyrics = null
+                if (this.lyrics.value?.trackId?.substringBefore(':') == baseId) this.lyrics.value = null
+                return
+            }
+            val result = TrackLyrics(trackId, lyrics)
+            if (state.value?.track?.id == trackId) this.lyrics.value = result
+            else preparedLyrics = result
+        }
+    }
+
+    override fun onNeuralLyricsResults(trackId: String, kinds: List<uniffi.yamusic_android.NeuralLyricsKind>) {
+        val baseId = trackId.substringBefore(':')
+        val results = kinds.toSet()
+        neuralLyricsResults.update { current ->
+            if (results.isEmpty()) current - baseId else current + (baseId to results)
+        }
+        neuralCatalogVersion.update { it + 1 }
+    }
+
+    override fun onNeuralTrackCatalog(request: ULong, results: List<uniffi.yamusic_android.NeuralTrackResult>) {
+        neuralTrackCatalog.update { current -> if (current != null && current.first > request) current else request to results }
+    }
+
+    override fun onNeuralTrackPreview(request: ULong, result: LyricsData?) {
+        neuralTrackPreview.update { current -> if (current != null && current.first > request) current else request to result }
+    }
+
+    override fun onUltraProgress(progress: UInt?) {
+        ultraProgress.value = progress
+    }
+
+    override fun runUltra(
+        audioPath: String, metadata: uniffi.yamusic_android.UltraMetadata, reference: LyricsData?, align: Boolean,
+    ): GigaOutput {
+        // Ultra calls back into Rust repeatedly. Running those nested JNA callbacks on the
+        // Rust-created CoreListener callback thread makes ART abort when JNA detaches it.
+        val task = FutureTask {
+            try {
+                GigaOutput(ultraRunner.run(audioPath, metadata, reference, align) { ultraProgress.value = it }, null)
+            } catch (e: Exception) {
+                GigaOutput(null, e.message ?: e::class.java.simpleName)
+            } catch (e: LinkageError) {
+                GigaOutput(null, "Не удалось загрузить Android-рантайм Parakeet Ultra")
+            }
+        }
+        Thread(task, "parakeet-ultra").apply {
+            isDaemon = true
+            start()
+        }
+        return try {
+            task.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            GigaOutput(null, "Обработка Parakeet Ultra прервана")
+        } catch (e: ExecutionException) {
+            val cause = e.cause ?: e
+            GigaOutput(null, cause.message ?: cause::class.java.simpleName)
+        }
+    }
+
+    override fun runEchora(audioPath: String, reference: LyricsData): GigaOutput = try {
+        GigaOutput(echoraRunner.align(audioPath, reference) { ultraProgress.value = it }, null)
+    } catch (e: Exception) {
+        GigaOutput(null, e.message ?: e::class.java.simpleName)
+    } catch (e: LinkageError) {
+        GigaOutput(null, "Не удалось загрузить Android-рантайм Echora Kara")
+    }
+
+    override fun onSyllaProgress(progress: UInt?) {
+        syllaProgress.value = progress
+    }
+
+    override fun runGiga(audioPath: String, useTpu: Boolean): GigaOutput = try {
+        val accelerator = if (useTpu) NeuralAccelerator.Tpu else NeuralAccelerator.Cpu
+        GigaOutput(gigaAm.transcribe(audioPath, accelerator) { gigaProgress.value = it }, null)
+    } catch (e: Exception) {
+        GigaOutput(null, e.message ?: e::class.java.simpleName)
+    } catch (e: LinkageError) {
+        GigaOutput(null, "Не удалось загрузить Android-рантайм GigaAM")
+    }
+
+    override fun onGigaProgress(progress: UInt?) {
+        gigaProgress.value = progress
+    }
+
+    override fun runSylla(modelDir: String, features: ByteArray): SyllaOutput =
+        runCatching { SyllaOutput(syllaRunner.run(modelDir, features) { syllaProgress.value = it }, null) }
+            .getOrElse {
+                val message = it.message ?: it::class.java.simpleName
+                ylog("Sylla LiteRT: $message")
+                SyllaOutput(ByteArray(0), message)
+            }
 
     override fun onPage(id: ULong, page: Page) {
         pages.update { it + (id to page) }

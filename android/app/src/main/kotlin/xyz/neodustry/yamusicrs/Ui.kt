@@ -2,6 +2,12 @@
 
 package xyz.neodustry.yamusicrs
 
+import androidx.compose.foundation.Image
+
+import androidx.compose.ui.layout.ContentScale
+
+import androidx.compose.ui.graphics.asImageBitmap
+
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -98,6 +104,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
@@ -500,12 +507,13 @@ private fun Main(app: YaApp, pal: Pal, s: PlayerState) {
         val tab = Tab.entries[pager.currentPage]
         if (tab == Tab.Settings && settingsPage != SettingsPage.Main) {
             val gesture = Any()
+            val parent = settingsPage.parent
             settingsBackGesture = gesture
             try {
                 // Жест может начаться, пока подменю ещё открывается.
                 if (settingsState.currentState == SettingsPage.Main) settingsState.snapTo(settingsPage)
-                progress.collect { settingsState.seekTo(it.progress, SettingsPage.Main) }
-                if (settingsBackGesture === gesture) settingsPage = SettingsPage.Main
+                progress.collect { settingsState.seekTo(it.progress, parent) }
+                if (settingsBackGesture === gesture) settingsPage = parent
             } finally {
                 // После жеста переход доезжает до выбранного экрана, даже если обработчик отменён.
                 if (settingsBackGesture === gesture) settingsBackGesture = null
@@ -965,25 +973,39 @@ internal fun Modifier.circleReveal(
 private fun BoxScope.WaveArt(app: YaApp, w: WaveShown, side: Dp, small: Dp, full: Dp, holes: BlobHoles, opaque: Boolean) {
     val artist = w.artist
     val cutout = artist?.cutout
-    if (cutout != null) {
-        // Вырезанное фото — без рамки, прямо на блобе; низ растворяется к обложке.
-        // Вырезка шире квадрата — на всю ширину экрана, низом к обложке, без обрезки.
-        Art(
-            app, cutout,
-            Modifier.requiredSize(full, side).graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    drawRect(
-                        Brush.verticalGradient(0.7f to Color.Black, 1f to Color.Transparent),
-                        blendMode = BlendMode.DstIn,
-                    )
-                },
-            plain = true,
-            align = Alignment.BottomCenter,
-        )
+    val enabled by app.artistCutoutEnabled.collectAsStateWithLifecycle()
+    val model by app.artistModel.collectAsStateWithLifecycle()
+    val modnetAccelerator by app.artistAccelerator.collectAsStateWithLifecycle()
+    val accelerator = if (model == NeuralVariant.PpMatting) NeuralAccelerator.Tpu else modnetAccelerator
+    val portrait = artist?.photo
+    val localCutout = if (cutout == null && enabled && artist != null && portrait != null) {
+        key(portrait, accelerator, model) {
+            androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null) {
+                val image = app.cover(portrait) ?: return@produceState
+                value = app.cutoutArtist(artist.artistId, artist.name, portrait, image, accelerator, model).takeUnless { it === image }
+            }.value
+        }
+    } else null
+    if (cutout != null || localCutout != null) {
+        val layer = Modifier.requiredSize(full, side)
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                drawRect(
+                    Brush.verticalGradient(0.7f to Color.Black, 1f to Color.Transparent),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        if (cutout != null) {
+            Art(app, cutout, layer, plain = true, align = Alignment.BottomCenter)
+        } else if (localCutout != null) {
+            Image(
+                remember(localCutout) { localCutout.asImageBitmap() }, null,
+                modifier = layer, alignment = Alignment.BottomCenter, contentScale = ContentScale.Fit,
+            )
+        }
     } else {
-        // Фото исполнителя (или обложка, если фото нет); концентрично: 48 снаружи.
-        Art(app, artist?.photo ?: w.t.cover, Modifier.size(side).blobHole(holes, 48.dp, opaque), corner = 48.dp)
+        Art(app, portrait ?: w.t.cover, Modifier.size(side).blobHole(holes, 48.dp, opaque), corner = 48.dp)
     }
     // Обложка трека наполовину на фото, в ободке цвета фона — читается как отдельный слой.
     // Фото нет — крупно и так обложка, второй раз её не показываем.
@@ -1096,7 +1118,31 @@ private fun Likes(app: YaApp, nav: Nav, loading: Boolean) {
         }
         return
     }
-    SearchPill(filter, { filter = it }, "Поиск среди ${tracksWord(likes.size)}")
+    Row(Modifier.fillMaxWidth().padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { SearchPill(filter, { filter = it }, "Поиск среди ${tracksWord(likes.size)}") }
+        val left = likes.count { it.available && !app.isDownloaded(it.id) }
+        val offline by app.state.collectAsStateWithLifecycle()
+        val source = uniffi.yamusic_android.Source.Likes
+        val bulk by app.collectionDownload.collectAsStateWithLifecycle()
+        val activeDownload = bulk?.takeIf { it.key == source.toString() }
+        if ((left > 0 && offline?.offline != true) || activeDownload != null) {
+            Box(Modifier.size(if (activeDownload != null) 52.dp else 48.dp), contentAlignment = Alignment.Center) {
+                activeDownload?.let {
+                    CircularProgressIndicator(
+                        progress = { (it.downloaded.toFloat() / it.total.coerceAtLeast(1uL).toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxSize(),
+                        strokeWidth = 2.dp,
+                    )
+                }
+                ShapeIconButton(
+                    Ic.Download,
+                    if (activeDownload != null) "Скачивается избранное" else "Скачать избранное",
+                    { if (activeDownload == null) app.core.downloadFrom(source, source.toString()) },
+                    size = 48.dp,
+                )
+            }
+        }
+    }
     val list = rememberLazyListState()
     val nowAt = remember(shown, now.id) { shown.indexOfFirst { it.value.id == now.id }.takeIf { it >= 0 } }
     Box(Modifier.fillMaxSize()) {
@@ -1665,8 +1711,9 @@ private fun Stage(
                         // (иначе обложка под шапкой подпрыгивает на каждой смене трека).
                         Text(s.format.ifEmpty { " " }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
-                    // Симметрия со «Свернуть»: заголовок по центру. Остальные действия — внизу, под пальцем.
-                    Spacer(Modifier.width(48.dp))
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        StageNeuralProgress(app)
+                    }
                 }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                     val wide = maxWidth > maxHeight * 1.2f
@@ -1717,6 +1764,45 @@ private fun Stage(
                 ModePicker(s.repeatOne, s.shuffle, pick.sel)
             }
         }
+    }
+}
+
+@Composable
+private fun StageNeuralProgress(app: YaApp) {
+    val ultra by app.ultraProgress.collectAsStateWithLifecycle()
+    val giga by app.gigaProgress.collectAsStateWithLifecycle()
+    val sylla by app.syllaProgress.collectAsStateWithLifecycle()
+    val showGiga = giga != null && (sylla == null || giga != 0u)
+    val progress = ultra ?: (if (showGiga) giga else sylla) ?: return
+    val model = when {
+        ultra != null -> "Parakeet"
+        showGiga -> "GigaAM"
+        else -> "Sylla"
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
+            if (progress == 0u) {
+                CircularProgressIndicator(Modifier.fillMaxSize(), strokeWidth = 2.dp)
+            } else {
+                CircularProgressIndicator(
+                    progress = { progress.toFloat() / 100 },
+                    modifier = Modifier.fillMaxSize(),
+                    strokeWidth = 2.dp,
+                )
+                Text(
+                    "$progress%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        Text(
+            model,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -2043,8 +2129,8 @@ private fun Modifier.fadeEdges(edge: Dp) = this
  * Строка текста: то, что в скобках, — подпевки и фон, их автор так и задумал вторым планом.
  * Скобки остаются (это авторская запись), но само содержимое тише и легче основного голоса.
  */
-private fun lyricLine(text: String, dim: Color): androidx.compose.ui.text.AnnotatedString =
-    androidx.compose.ui.text.buildAnnotatedString {
+private fun lyricLine(text: String, dim: Color): androidx.compose.ui.text.AnnotatedString {
+    return androidx.compose.ui.text.buildAnnotatedString {
         var depth = 0
         var from = 0
         fun flush(to: Int, back: Boolean) {
@@ -2069,6 +2155,7 @@ private fun lyricLine(text: String, dim: Color): androidx.compose.ui.text.Annota
         // Незакрытая скобка — обычный текст.
         flush(text.length, false)
     }
+}
 
 /**
  * Текст песни. Синхронный: строки одного размера (без прыжков вёрстки), текущая — белая и
@@ -2083,6 +2170,7 @@ private fun LyricsView(app: YaApp, l: LyricsData, clock: PlayClock) {
         shadow = Shadow(Color.Black.copy(alpha = 0.6f), blurRadius = 16f),
     )
     val ink = MaterialTheme.colorScheme.onSurface
+    val wordHighlight by app.lyricWordHighlight.collectAsStateWithLifecycle()
     if (!l.synced) {
         Column(Modifier.fillMaxSize().fadeEdges(48.dp).verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
             val soft = ink.copy(alpha = 0.5f)
@@ -2095,13 +2183,34 @@ private fun LyricsView(app: YaApp, l: LyricsData, clock: PlayClock) {
     }
     val dim = ink.copy(alpha = 0.55f)
     val texts = remember(l, dim) { l.lines.map { lyricLine(it.text, dim) } }
-    val cur by remember(l, clock) { derivedStateOf { l.lines.indexOfLast { it.timeMs.toLong() <= clock.pos() + 250 } } }
+    val hasWordTimes = remember(l) { l.lines.any { it.wordTimesMs.isNotEmpty() } }
+    val cur by remember(l, clock, hasWordTimes) {
+        derivedStateOf {
+            val position = clock.pos() + 250
+            l.lines.indexOfLast {
+                it.text.isNotBlank() && (!hasWordTimes || it.wordTimesMs.isNotEmpty()) && it.timeMs.toLong() <= position
+            }
+        }
+    }
     val list = rememberLazyListState()
     LaunchedEffect(cur) { if (cur >= 0) list.animateScrollToItem(cur) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().fadeEdges(64.dp), state = list, contentPadding = PaddingValues(top = maxHeight / 3, bottom = maxHeight * 2 / 3)) {
             itemsIndexed(l.lines) { i, line ->
                 val active = i == cur
+                val activeWord by remember(active, line, wordHighlight, clock) {
+                    derivedStateOf {
+                        if (active && wordHighlight) line.wordTimesMs.indexOfLast { it.toLong() <= clock.pos() + 250 }
+                        else -1
+                    }
+                }
+                val wordRange = remember(line, activeWord) {
+                    line.wordStartUtf16.getOrNull(activeWord)?.toInt()?.takeIf { it in line.text.indices }?.let { start ->
+                        val end = (start until line.text.length).firstOrNull { line.text[it].isWhitespace() } ?: line.text.length
+                        start until end
+                    }
+                }
+                var textLayout by remember(line.text) { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
                 val alpha by animateFloatAsState(
                     when {
                         active -> 1f
@@ -2118,6 +2227,7 @@ private fun LyricsView(app: YaApp, l: LyricsData, clock: PlayClock) {
                 } else {
                     Text(
                         texts[i],
+                        onTextLayout = { textLayout = it },
                         style = base,
                         color = ink,
                         // Масштаб — снаружи обрезки: раньше строка увеличивалась внутри своей же
@@ -2134,7 +2244,28 @@ private fun LyricsView(app: YaApp, l: LyricsData, clock: PlayClock) {
                             .clip(RoundedCornerShape(14.dp))
                             .clickable { app.core.seek(line.timeMs) }
                             // Запас под тень букв (blur 16 px), иначе рамка срезает её у краёв.
-                            .padding(vertical = 6.dp, horizontal = 8.dp),
+                            .padding(vertical = 6.dp, horizontal = 8.dp)
+                            .drawWithContent {
+                                val layout = textLayout
+                                if (layout != null && wordRange != null) {
+                                    val firstLine = layout.getLineForOffset(wordRange.first)
+                                    val lastLine = layout.getLineForOffset(wordRange.last)
+                                    for (row in firstLine..lastLine) {
+                                        val start = maxOf(wordRange.first, layout.getLineStart(row))
+                                        val end = minOf(wordRange.last + 1, layout.getLineEnd(row))
+                                        if (start >= end) continue
+                                        val bounds = layout.getPathForRange(start, end).getBounds()
+                                        val inset = 2.dp.toPx()
+                                        drawRoundRect(
+                                            color = ink.copy(alpha = 0.18f),
+                                            topLeft = Offset(bounds.left - inset, bounds.top + inset),
+                                            size = androidx.compose.ui.geometry.Size(bounds.width + inset * 2, (bounds.height - inset * 2).coerceAtLeast(0f)),
+                                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6.dp.toPx()),
+                                        )
+                                    }
+                                }
+                                drawContent()
+                            },
                     )
                 }
             }
